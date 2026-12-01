@@ -431,9 +431,20 @@ void KeyVerificationSession::handleReady(const KeyVerificationReadyEvent& event)
 void KeyVerificationSession::handleStart(const KeyVerificationStartEvent& event)
 {
     if (startSentByUs) {
-        if (m_remoteUserId > m_connection->userId()) {
+        // Both sides sent a start. Spec (key verification framework): with different methods,
+        // cancel with m.unexpected_message. Otherwise the start from the lexicographically
+        // smaller user ID wins, or from the smaller device ID when the user is the same.
+        if (event.method() != SasV1Method) {
+            cancelVerification(UNEXPECTED_MESSAGE);
             return;
         }
+        if (m_remoteUserId > m_connection->userId()
+            || (m_remoteUserId == m_connection->userId()
+                && m_remoteDeviceId > m_connection->deviceId())) {
+            // Ours wins: ignore theirs and stay in WAITINGFORACCEPT for their accept of ours
+            return;
+        }
+        // Theirs wins: drop ours and accept theirs
         startSentByUs = false;
     }
     const auto& theirMacs = event.messageAuthenticationCodes();
