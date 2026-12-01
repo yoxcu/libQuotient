@@ -2019,6 +2019,18 @@ void Connection::startSelfVerification()
             devices += id;
         }
     }
+    // A device that still has an open request from us cancels both that one and a new one
+    // (matrix-rust-sdk does), so cancel our unanswered requests to own devices first. Each cancel
+    // goes out before the new request to the same device.
+    QList<KeyVerificationSession*> unanswered;
+    for (auto* session : std::as_const(d->encryptionData->verificationSessions))
+        if (session->state() == KeyVerificationSession::WAITINGFORREADY
+            && session->property("remoteUserId").toString() == userId())
+            unanswered += session;
+    for (auto* session : std::as_const(unanswered)) {
+        d->encryptionData->verificationSessions.remove(session->transactionId());
+        session->cancelVerification(KeyVerificationSession::USER);
+    }
     // One request per device, each with its own transaction id. Once one device has accepted, the
     // requests to the other devices are cancelled with m.accepted (spec, key verification framework).
     auto requests = std::make_shared<QList<QPointer<KeyVerificationSession>>>();
