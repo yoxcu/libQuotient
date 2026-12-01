@@ -6,7 +6,9 @@
 
 #include <QtTest/QSignalSpy>
 #include <QTest>
+#include <QtCore/QBuffer>
 #include <QtCore/QDateTime>
+#include <QtCore/QJsonDocument>
 
 #include <Quotient/connection.h>
 #include <Quotient/database.h>
@@ -15,6 +17,7 @@
 #include <Quotient/e2ee/cryptoutils.h>
 
 using namespace Quotient;
+using namespace std::chrono_literals;
 
 namespace {
 // An outgoing session that has sent its request, got a ready and sent its own start
@@ -73,10 +76,39 @@ Connection* connectionWithOwnDevices()
     return connection;
 }
 
-// BaseJob::apiEndpoint() is protected
+// BaseJob::apiEndpoint() and requestData() are protected
 struct EndpointPeek : BaseJob {
     static constexpr auto endpoint = &EndpointPeek::apiEndpoint;
+    static constexpr auto data = &EndpointPeek::requestData;
 };
+
+// One to-device message as it went out: target, event type and content
+struct SentToDevice {
+    QString userId;
+    QString deviceId;
+    QString type;
+    QJsonObject content;
+};
+
+// The messages of a sendToDevice request, once per request (the mock connection fails every
+// request, each of its attempts emits requestFailed; the endpoint has a unique transaction id)
+QList<SentToDevice> sentToDevice(BaseJob* job, QSet<QString>& seenEndpoints)
+{
+    const auto endpoint = QString::fromLatin1((job->*EndpointPeek::endpoint)());
+    const auto* buffer = qobject_cast<QBuffer*>((job->*EndpointPeek::data)().source());
+    if (!endpoint.contains("/sendToDevice/"_L1) || !buffer || seenEndpoints.contains(endpoint))
+        return {};
+    seenEndpoints.insert(endpoint);
+    const auto type = endpoint.section(u'/', -2, -2);
+    QList<SentToDevice> result;
+    const auto messages = QJsonDocument::fromJson(buffer->data())["messages"_L1].toObject();
+    for (auto user = messages.begin(); user != messages.end(); ++user) {
+        const auto devices = user->toObject();
+        for (auto it = devices.begin(); it != devices.end(); ++it)
+            result.append({ user.key(), it.key(), type, it->toObject() });
+    }
+    return result;
+}
 
 QHash<QString, KeyVerificationSession*> sessionsByDevice(Connection* connection)
 {
@@ -276,6 +308,79 @@ private Q_SLOTS:
         QCOMPARE(newSessionSpy.count(), 1);
         QCOMPARE(newSessionSpy.at(0).at(0).value<KeyVerificationSession*>(), sessions["CCC"_L1]);
         QCOMPARE(sessions["BBB"_L1]->error(), KeyVerificationSession::SESSION_ACCEPTED);
+    }
+
+    // A second "Verify this device" while the requests of the first are unanswered: a device that
+    // gets a new request while it has an open one from the same user cancels both (Element does),
+    // so the open ones must be cancelled first, and each cancel must reach its device before the
+    // new request does.
+    void testSelfVerificationRetryCancelsOpenRequests()
+    {
+        auto connection = connectionWithOwnDevices();
+        QList<SentToDevice> sent;
+        QSet<QString> seenEndpoints;
+        QObject guard;
+        connect(connection, &Connection::requestFailed, &guard,
+                [&sent, &seenEndpoints](BaseJob* job) {
+                    sent += sentToDevice(job, seenEndpoints);
+                });
+        connection->startSelfVerification();
+        QCoreApplication::processEvents();
+        QHash<QString, QPointer<KeyVerificationSession>> first;
+        QHash<QString, QString> firstIds;
+        for (const auto& [device, session] : sessionsByDevice(connection).asKeyValueRange()) {
+            first.insert(device, session);
+            firstIds.insert(device, session->transactionId());
+        }
+        QCOMPARE(first.size(), 3);
+        // A request to another user is not affected
+        auto other = connection->startKeyVerificationSession("@alice:localhost"_L1, "BBB"_L1);
+        QCoreApplication::processEvents();
+        QCOMPARE(other->state(), KeyVerificationSession::WAITINGFORREADY);
+
+        // AAA declines, BBB and CCC do not answer
+        deliverToDevice(connection, "m.key.verification.cancel"_L1,
+                        { { "transaction_id"_L1, first["AAA"_L1]->transactionId() },
+                          { "code"_L1, "m.user"_L1 },
+                          { "reason"_L1, "test"_L1 } });
+        QCOMPARE(first["AAA"_L1]->state(), KeyVerificationSession::CANCELED);
+
+        connection->startSelfVerification();
+        for (const auto& device : { "BBB"_L1, "CCC"_L1 }) {
+            QVERIFY(first[device]);
+            QCOMPARE(first[device]->state(), KeyVerificationSession::CANCELED);
+            QCOMPARE(first[device]->error(), KeyVerificationSession::USER);
+        }
+        QCOMPARE(other->state(), KeyVerificationSession::WAITINGFORREADY);
+        QCoreApplication::processEvents(); // The new sessions send their requests
+        QHash<QString, QString> second;
+        for (auto* session : connection->findChildren<KeyVerificationSession*>())
+            if (session != other && session->state() == KeyVerificationSession::WAITINGFORREADY)
+                second.insert(session->remoteDeviceId(), session->transactionId());
+        QCOMPARE(second.size(), 3);
+
+        // 3 + 3 requests, 2 cancels and the request to @alice
+        QTRY_COMPARE_WITH_TIMEOUT(sent.size(), 9, 30s);
+        using Messages = QList<std::pair<QString, QString>>; // Event type, transaction id
+        const auto toOwnDevice = [&sent, connection](const QString& device) {
+            Messages result;
+            for (const auto& message : std::as_const(sent))
+                if (message.userId == connection->userId() && message.deviceId == device)
+                    result.append(
+                        { message.type, message.content["transaction_id"_L1].toString() });
+            return result;
+        };
+        const auto request = "m.key.verification.request"_L1;
+        const auto cancel = "m.key.verification.cancel"_L1;
+        QCOMPARE(toOwnDevice("AAA"_L1),
+                 (Messages{ { request, firstIds["AAA"_L1] }, { request, second["AAA"_L1] } }));
+        for (const auto& device : { "BBB"_L1, "CCC"_L1 })
+            QCOMPARE(toOwnDevice(device), (Messages{ { request, firstIds[device] },
+                                                     { cancel, firstIds[device] },
+                                                     { request, second[device] } }));
+        for (const auto& message : std::as_const(sent))
+            if (message.type == cancel)
+                QCOMPARE(message.content["code"_L1].toString(), "m.user"_L1);
     }
 
     // As the receiver of a request we send ready and then start. The start must go out only after
