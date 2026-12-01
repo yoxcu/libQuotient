@@ -19,6 +19,9 @@
 #include "csapi/wellknown.h"
 
 #include <QtCore/QCoreApplication>
+#include <QtCore/QPointer>
+
+#include <deque>
 
 namespace Quotient {
 
@@ -77,6 +80,16 @@ public:
         != "json"_L1;
     bool lazyLoading = false;
 
+    //! Messages that Connection::sendToDevice() sends to one device go out one after another:
+    //! the next request starts when the previous one has finished. The server stores them, and
+    //! the device receives them, in the order they were sent; key verification relies on that
+    //! (m.key.verification.ready must arrive before m.key.verification.start).
+    struct ToDeviceQueue {
+        QPointer<BaseJob> running;
+        std::deque<std::pair<QString, QJsonObject>> pending; // event type, content
+    };
+    QHash<std::pair<QString, QString>, ToDeviceQueue> toDeviceQueues; // key: user id, device id
+
     bool supportsLoginFlow(const LoginFlowType& flowType) const
     {
         return rangeContains(loginFlows, flowType, &LoginFlow::type);
@@ -109,6 +122,9 @@ public:
     void consumeAccountData(Events&& accountDataEvents);
     void consumePresenceData(Events&& presenceData);
     void consumeToDeviceEvents(Events&& toDeviceEvents);
+    void sendToDeviceInOrder(const QString& userId, const QString& deviceId,
+                             const QString& eventType, const QJsonObject& content);
+    void sendNextToDevice(const std::pair<QString, QString>& target);
 
     void packAndSendAccountData(EventPtr&& event)
     {
