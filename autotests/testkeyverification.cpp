@@ -56,6 +56,11 @@ Connection* connectionWithOwnDevices()
     return connection;
 }
 
+// BaseJob::apiEndpoint() is protected
+struct EndpointPeek : BaseJob {
+    static constexpr auto endpoint = &EndpointPeek::apiEndpoint;
+};
+
 QHash<QString, KeyVerificationSession*> sessionsByDevice(Connection* connection)
 {
     QHash<QString, KeyVerificationSession*> result;
@@ -194,6 +199,38 @@ private Q_SLOTS:
         QCOMPARE(newSessionSpy.count(), 1);
         QCOMPARE(newSessionSpy.at(0).at(0).value<KeyVerificationSession*>(), sessions["CCC"_L1]);
         QCOMPARE(sessions["BBB"_L1]->error(), KeyVerificationSession::SESSION_ACCEPTED);
+    }
+
+    // As the receiver of a request we send ready and then start. The start must go out only after
+    // the ready request has finished: the server keeps the order in which it gets the requests,
+    // and a device that gets the start before the ready drops it (KDE bug 508483).
+    void testIncomingStartGoesOutAfterReady()
+    {
+        auto connection = Connection::makeMockConnection("@carl:localhost"_L1);
+        QByteArrayList finishedRequests;
+        QObject guard;
+        connect(connection, &Connection::requestFailed, &guard, [&finishedRequests](BaseJob* job) {
+            finishedRequests += (job->*EndpointPeek::endpoint)();
+        });
+        const auto transactionId = "ready_then_start"_L1;
+        auto session = new KeyVerificationSession(
+            u"@bob:localhost"_s,
+            KeyVerificationRequestEvent(transactionId, u"DEFABC"_s, { SasV1Method },
+                                        QDateTime::currentDateTime()),
+            connection, false);
+        session->sendReady();
+        QCOMPARE(session->state(), KeyVerificationSession::WAITINGFORACCEPT);
+        // Only the ready request has been made so far
+        QByteArrayList requests;
+        for (auto* job : connection->findChildren<BaseJob*>())
+            if (const auto endpoint = (job->*EndpointPeek::endpoint)(); endpoint.contains("/sendToDevice/"))
+                requests += endpoint;
+        QCOMPARE(requests.size(), 1);
+        QVERIFY(requests.front().contains("m.key.verification.ready"));
+        // The mock connection fails every request; the start follows once the ready one finished
+        QTRY_COMPARE(finishedRequests.size(), 2);
+        QVERIFY(finishedRequests[0].contains("m.key.verification.ready"));
+        QVERIFY(finishedRequests[1].contains("m.key.verification.start"));
     }
 };
 QTEST_GUILESS_MAIN(TestKeyVerificationSession)
