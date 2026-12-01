@@ -4,14 +4,66 @@
 
 #include "olm/sas.h"
 
+#include <QtTest/QSignalSpy>
 #include <QTest>
 #include <QtCore/QDateTime>
 
 #include <Quotient/connection.h>
+#include <Quotient/database.h>
+#include <Quotient/syncdata.h>
 #include <Quotient/e2ee/qolmaccount.h>
 #include <Quotient/e2ee/cryptoutils.h>
 
 using namespace Quotient;
+
+namespace {
+// Feeds a sync response into the connection (Connection::onSyncSuccess() is protected)
+struct SyncFeeder : Connection {
+    static constexpr auto onSync = &SyncFeeder::onSyncSuccess;
+};
+
+// Delivers a to-device event from the connection's own user
+void deliverToDevice(Connection* connection, const QString& type, const QJsonObject& content)
+{
+    const QJsonObject event{ { "type"_L1, type },
+                             { "sender"_L1, connection->userId() },
+                             { "content"_L1, content } };
+    SyncData data;
+    data.parseJson(QJsonObject{
+        { "to_device"_L1, QJsonObject{ { "events"_L1, QJsonArray{ event } } } },
+        // Enough one-time keys, so the mock connection does not try to upload new ones
+        { "device_one_time_keys_count"_L1, QJsonObject{ { SignedCurve25519Key, 1000 } } } });
+    (connection->*SyncFeeder::onSync)(std::move(data), false);
+}
+
+// A mock connection of @carl:localhost (device id "") that knows its own devices AAA, BBB, CCC
+Connection* connectionWithOwnDevices()
+{
+    auto connection = Connection::makeMockConnection("@carl:localhost"_L1);
+    // The database is shared by all mock connections of this user (and kept between runs)
+    auto clear = connection->database()->prepareQuery(
+        "DELETE FROM tracked_devices WHERE matrixId=:matrixId;"_L1);
+    clear.bindValue(":matrixId"_L1, connection->userId());
+    connection->database()->execute(clear);
+    for (const auto& device : { "AAA"_L1, "BBB"_L1, "CCC"_L1 }) {
+        auto query = connection->database()->prepareQuery(
+            "INSERT INTO tracked_devices(matrixId, deviceId, selfVerified)"
+            " VALUES(:matrixId, :deviceId, 1);"_L1);
+        query.bindValue(":matrixId"_L1, connection->userId());
+        query.bindValue(":deviceId"_L1, device);
+        connection->database()->execute(query);
+    }
+    return connection;
+}
+
+QHash<QString, KeyVerificationSession*> sessionsByDevice(Connection* connection)
+{
+    QHash<QString, KeyVerificationSession*> result;
+    for (auto* session : connection->findChildren<KeyVerificationSession*>())
+        result.insert(session->remoteDeviceId(), session);
+    return result;
+}
+} // namespace
 
 class TestKeyVerificationSession : public QObject
 {
@@ -60,6 +112,83 @@ private Q_SLOTS:
         session->sendMac();
         QVERIFY(session->state() == KeyVerificationSession::WAITINGFORMAC);
         //TODO: Send and verify the mac once we have a way of getting the KeyVerificationKeyEvent sent by the session.
+    }
+
+    // "Verify this device": one request per own device
+    void testSelfVerificationOtherDeviceCancels()
+    {
+        auto connection = connectionWithOwnDevices();
+        QSignalSpy newSessionSpy(connection, &Connection::newKeyVerificationSession);
+        connection->startSelfVerification();
+        QCoreApplication::processEvents(); // The sessions send their requests
+        auto sessions = sessionsByDevice(connection);
+        QCOMPARE(sessions.size(), 3);
+        for (auto* session : std::as_const(sessions))
+            QCOMPARE(session->state(), KeyVerificationSession::WAITINGFORREADY);
+
+        // AAA gives up (here: a timeout). That must not end the requests to BBB and CCC.
+        deliverToDevice(connection, "m.key.verification.cancel"_L1,
+                        { { "transaction_id"_L1, sessions["AAA"_L1]->transactionId() },
+                          { "code"_L1, "m.timeout"_L1 },
+                          { "reason"_L1, "test"_L1 } });
+        QCOMPARE(sessions["AAA"_L1]->state(), KeyVerificationSession::CANCELED);
+        QCOMPARE(newSessionSpy.count(), 0);
+        QCOMPARE(sessions["BBB"_L1]->state(), KeyVerificationSession::WAITINGFORREADY);
+        QCOMPARE(sessions["CCC"_L1]->state(), KeyVerificationSession::WAITINGFORREADY);
+
+        // AAA's session goes away; the next event must not touch it
+        delete sessions.take("AAA"_L1);
+
+        // BBB accepts: its session is handed out, CCC's request is cancelled with m.accepted
+        deliverToDevice(connection, "m.key.verification.ready"_L1,
+                        { { "transaction_id"_L1, sessions["BBB"_L1]->transactionId() },
+                          { "from_device"_L1, "BBB"_L1 },
+                          { "methods"_L1, QJsonArray{ SasV1Method } } });
+        QCOMPARE(newSessionSpy.count(), 1);
+        QCOMPARE(newSessionSpy.at(0).at(0).value<KeyVerificationSession*>(), sessions["BBB"_L1]);
+        QCOMPARE(sessions["BBB"_L1]->state(), KeyVerificationSession::WAITINGFORACCEPT);
+        QCOMPARE(sessions["CCC"_L1]->state(), KeyVerificationSession::CANCELED);
+        QCOMPARE(sessions["CCC"_L1]->error(), KeyVerificationSession::SESSION_ACCEPTED);
+
+        // A late ready from CCC is ignored and does not open a second session
+        deliverToDevice(connection, "m.key.verification.ready"_L1,
+                        { { "transaction_id"_L1, sessions["CCC"_L1]->transactionId() },
+                          { "from_device"_L1, "CCC"_L1 },
+                          { "methods"_L1, QJsonArray{ SasV1Method } } });
+        QCOMPARE(newSessionSpy.count(), 1);
+        QCOMPARE(sessions["BBB"_L1]->state(), KeyVerificationSession::WAITINGFORACCEPT);
+    }
+
+    void testSelfVerificationOtherDeviceDeclines()
+    {
+        auto connection = connectionWithOwnDevices();
+        QSignalSpy newSessionSpy(connection, &Connection::newKeyVerificationSession);
+        connection->startSelfVerification();
+        QCoreApplication::processEvents();
+        auto sessions = sessionsByDevice(connection);
+        QCOMPARE(sessions.size(), 3);
+
+        // A decline (m.user) from AAA ends only AAA's request. Element sends m.user by itself when
+        // it gets a request while an older one from the same user is still open, so a stale
+        // device must not end the requests to the others.
+        deliverToDevice(connection, "m.key.verification.cancel"_L1,
+                        { { "transaction_id"_L1, sessions["AAA"_L1]->transactionId() },
+                          { "code"_L1, "m.user"_L1 },
+                          { "reason"_L1, "test"_L1 } });
+        QCOMPARE(newSessionSpy.count(), 0);
+        QCOMPARE(sessions["AAA"_L1]->state(), KeyVerificationSession::CANCELED);
+        QCOMPARE(sessions["AAA"_L1]->error(), KeyVerificationSession::REMOTE_USER);
+        QCOMPARE(sessions["BBB"_L1]->state(), KeyVerificationSession::WAITINGFORREADY);
+        QCOMPARE(sessions["CCC"_L1]->state(), KeyVerificationSession::WAITINGFORREADY);
+
+        // CCC accepts
+        deliverToDevice(connection, "m.key.verification.ready"_L1,
+                        { { "transaction_id"_L1, sessions["CCC"_L1]->transactionId() },
+                          { "from_device"_L1, "CCC"_L1 },
+                          { "methods"_L1, QJsonArray{ SasV1Method } } });
+        QCOMPARE(newSessionSpy.count(), 1);
+        QCOMPARE(newSessionSpy.at(0).at(0).value<KeyVerificationSession*>(), sessions["CCC"_L1]);
+        QCOMPARE(sessions["BBB"_L1]->error(), KeyVerificationSession::SESSION_ACCEPTED);
     }
 };
 QTEST_GUILESS_MAIN(TestKeyVerificationSession)

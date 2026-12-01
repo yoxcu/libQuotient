@@ -2015,19 +2015,38 @@ void Connection::startSelfVerification()
             devices += id;
         }
     }
+    // One request per device, each with its own transaction id. Once one device has accepted, the
+    // requests to the other devices are cancelled with m.accepted, as the spec asks.
+    auto requests = std::make_shared<QList<QPointer<KeyVerificationSession>>>();
+    auto cancelOtherRequests = [this, requests](const KeyVerificationSession* accepted) {
+        for (const auto& other : std::exchange(*requests, {})) {
+            if (!other || other == accepted || other->state() == KeyVerificationSession::CANCELED
+                || other->state() == KeyVerificationSession::DONE)
+                continue;
+            // Events that still arrive for it are ignored like those for any unknown transaction
+            d->encryptionData->verificationSessions.remove(other->transactionId());
+            other->cancelVerification(KeyVerificationSession::SESSION_ACCEPTED);
+        }
+    };
     for (const auto &device : devices) {
         auto session = new KeyVerificationSession(userId(), device, this);
+        requests->append(session);
         d->encryptionData->verificationSessions[session->transactionId()] = session;
-        connect(session, &QObject::destroyed, this, [this, session] {
-            d->encryptionData->verificationSessions.remove(session->transactionId());
+        // The session's members are gone by the time destroyed() is emitted: keep a copy of the id
+        connect(session, &QObject::destroyed, this, [this, txnId = session->transactionId()] {
+            d->encryptionData->verificationSessions.remove(txnId);
         });
-        connectUntil(this, &Connection::keyVerificationStateChanged, session, [session, this](const auto &changedSession, const auto state){
-            if (changedSession->transactionId() == session->transactionId() && state != KeyVerificationSession::CANCELED) {
-                emit newKeyVerificationSession(session);
-                return true;
-            }
-            return state == KeyVerificationSession::CANCELED;
-        });
+        connectUntil(this, &Connection::keyVerificationStateChanged, session,
+                     [session, cancelOtherRequests, this](const auto& changedSession,
+                                                          const auto state) {
+                         if (changedSession != session)
+                             return false;
+                         if (state == KeyVerificationSession::CANCELED)
+                             return true;
+                         emit newKeyVerificationSession(session);
+                         cancelOtherRequests(session);
+                         return true;
+                     });
     }
 }
 
