@@ -1856,7 +1856,8 @@ void Connection::sendToDevice(const QString& targetUserId,
                               bool encrypted)
 {
     if (!encrypted) {
-        sendToDevices(event.matrixType(), {{targetUserId, {{targetDeviceId, event.contentJson()}}}});
+        d->sendToDeviceInOrder(targetUserId, targetDeviceId, event.matrixType(),
+                               event.contentJson());
         return;
     }
 
@@ -1870,10 +1871,39 @@ void Connection::sendToDevice(const QString& targetUserId,
                        << "is missing, to-device message won't be sent";
         return;
     }
-    sendToDevices(EncryptedEvent::TypeId,
-                  {{targetUserId,
-                    {{targetDeviceId, d->encryptionData->assembleEncryptedContent(
-                                          event.fullJson(), targetUserId, targetDeviceId)}}}});
+    // Encrypt now, so the Olm messages are created in the same order as they are sent
+    d->sendToDeviceInOrder(targetUserId, targetDeviceId, EncryptedEvent::TypeId,
+                           d->encryptionData->assembleEncryptedContent(event.fullJson(),
+                                                                       targetUserId,
+                                                                       targetDeviceId));
+}
+
+void Connection::Private::sendToDeviceInOrder(const QString& userId, const QString& deviceId,
+                                              const QString& eventType, const QJsonObject& content)
+{
+    const std::pair target{ userId, deviceId };
+    auto& queue = toDeviceQueues[target];
+    queue.pending.emplace_back(eventType, content);
+    if (!queue.running)
+        sendNextToDevice(target);
+}
+
+void Connection::Private::sendNextToDevice(const std::pair<QString, QString>& target)
+{
+    const auto it = toDeviceQueues.find(target);
+    if (it == toDeviceQueues.end())
+        return;
+    if (it->pending.empty()) {
+        toDeviceQueues.erase(it);
+        return;
+    }
+    const auto [eventType, content] = std::move(it->pending.front());
+    it->pending.pop_front();
+    auto* const job =
+        q->sendToDevices(eventType, { { target.first, { { target.second, content } } } });
+    it->running = job;
+    // finished() comes after success, after the last retry failed, and on abandon()
+    QObject::connect(job, &BaseJob::finished, q, [this, target] { sendNextToDevice(target); });
 }
 
 bool Connection::isVerifiedSession(const QByteArray& megolmSessionId) const
