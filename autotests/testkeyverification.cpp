@@ -17,6 +17,23 @@
 using namespace Quotient;
 
 namespace {
+// An outgoing session that has sent its request, got a ready and sent its own start
+KeyVerificationSession* sessionAfterOwnStart(Connection* connection, const QString& remoteUserId,
+                                             const QString& remoteDeviceId,
+                                             const QString& transactionId)
+{
+    auto session = connection->startKeyVerificationSession(remoteUserId, remoteDeviceId);
+    session->sendRequest();
+    session->handleEvent(KeyVerificationReadyEvent(transactionId, remoteDeviceId, { SasV1Method }));
+    return session;
+}
+
+KeyVerificationAcceptEvent acceptEvent(const QString& transactionId)
+{
+    return KeyVerificationAcceptEvent(transactionId,
+                                      QString::fromLatin1("commitment_TODO"_ba.toBase64()));
+}
+
 // Feeds a sync response into the connection (Connection::onSyncSuccess() is protected)
 struct SyncFeeder : Connection {
     static constexpr auto onSync = &SyncFeeder::onSyncSuccess;
@@ -117,6 +134,71 @@ private Q_SLOTS:
         session->sendMac();
         QVERIFY(session->state() == KeyVerificationSession::WAITINGFORMAC);
         //TODO: Send and verify the mac once we have a way of getting the KeyVerificationKeyEvent sent by the session.
+    }
+
+    // Glare: both sides sent m.key.verification.start with the same method. The start from the
+    // smaller user ID wins; for the same user the device IDs decide.
+    void testGlareSameUserOwnStartWins()
+    {
+        // The mock connection's device id is "", smaller than any other device id
+        auto connection = Connection::makeMockConnection("@carl:localhost"_L1);
+        const auto transactionId = "glare_same_user"_L1;
+        auto session = sessionAfterOwnStart(connection, connection->userId(), "ABCDEF"_L1,
+                                            transactionId);
+        QCOMPARE(session->state(), KeyVerificationSession::WAITINGFORACCEPT);
+        session->handleEvent(KeyVerificationStartEvent(transactionId, "ABCDEF"_L1));
+        QCOMPARE(session->state(), KeyVerificationSession::WAITINGFORACCEPT); // Theirs ignored
+        // The other device accepts our start, as the spec tells it to: not unexpected
+        session->handleEvent(acceptEvent(transactionId));
+        QCOMPARE(session->state(), KeyVerificationSession::WAITINGFORKEY);
+    }
+
+    void testGlareOtherUserOwnStartWins()
+    {
+        auto connection = Connection::makeMockConnection("@carl:localhost"_L1);
+        const auto transactionId = "glare_larger_user"_L1;
+        auto session = sessionAfterOwnStart(connection, "@dave:localhost"_L1, "ABCDEF"_L1,
+                                            transactionId);
+        session->handleEvent(KeyVerificationStartEvent(transactionId, "ABCDEF"_L1));
+        QCOMPARE(session->state(), KeyVerificationSession::WAITINGFORACCEPT);
+        session->handleEvent(acceptEvent(transactionId));
+        QCOMPARE(session->state(), KeyVerificationSession::WAITINGFORKEY);
+    }
+
+    void testGlareOtherUserTheirStartWins()
+    {
+        auto connection = Connection::makeMockConnection("@carl:localhost"_L1);
+        const auto transactionId = "glare_smaller_user"_L1;
+        auto session = sessionAfterOwnStart(connection, "@alice:localhost"_L1, "ABCDEF"_L1,
+                                            transactionId);
+        session->handleEvent(KeyVerificationStartEvent(transactionId, "ABCDEF"_L1));
+        // Ours dropped, theirs accepted
+        QCOMPARE(session->state(), KeyVerificationSession::ACCEPTED);
+        // The flow goes on with their start: their key comes next
+        auto sas = olm_sas(new std::byte[olm_sas_size()]);
+        const auto randomLength = olm_create_sas_random_length(sas);
+        olm_create_sas(sas, getRandom(randomLength).data(), randomLength);
+        auto keyBytes = byteArrayForOlm(olm_sas_pubkey_length(sas));
+        olm_sas_get_pubkey(sas, keyBytes.data(), unsignedSize(keyBytes));
+        session->handleEvent(KeyVerificationKeyEvent(transactionId, QString::fromLatin1(keyBytes)));
+        QCOMPARE(session->state(), KeyVerificationSession::WAITINGFORVERIFICATION);
+    }
+
+    void testGlareDifferentMethods()
+    {
+        auto connection = Connection::makeMockConnection("@carl:localhost"_L1);
+        const auto transactionId = "glare_methods"_L1;
+        auto session = sessionAfterOwnStart(connection, "@alice:localhost"_L1, "ABCDEF"_L1,
+                                            transactionId);
+        const auto theirStart = loadEvent<KeyVerificationStartEvent>(QJsonObject{
+            { "type"_L1, KeyVerificationStartEvent::TypeId },
+            { "content"_L1, QJsonObject{ { "transaction_id"_L1, transactionId },
+                                         { "from_device"_L1, "ABCDEF"_L1 },
+                                         { "method"_L1, "m.reciprocate.v1"_L1 } } } });
+        QVERIFY(theirStart);
+        session->handleEvent(*theirStart);
+        QCOMPARE(session->state(), KeyVerificationSession::CANCELED);
+        QCOMPARE(session->error(), KeyVerificationSession::UNEXPECTED_MESSAGE);
     }
 
     // "Verify this device": one request per own device
