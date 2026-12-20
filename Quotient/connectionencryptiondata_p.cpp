@@ -817,6 +817,12 @@ QJsonObject ConnectionEncryptionData::assembleEncryptedContent(
     payloadJson.insert("keys"_L1,
                        QJsonObject{
                            { Ed25519Key, olmAccount.identityKeys().ed25519 } });
+    // MSC4147: lets the receiver handle us before it has queried our keys
+    auto senderDeviceKeys = olmAccount.deviceKeys();
+    const auto known = deviceKeys.value(q->userId()).value(q->deviceId());
+    if (known.keys == senderDeviceKeys.keys) // with our self-signing signature, if we have it
+        senderDeviceKeys.signatures[q->userId()].insert(known.signatures.value(q->userId()));
+    payloadJson.insert("sender_device_keys"_L1, toJson(senderDeviceKeys));
     payloadJson.insert("recipient"_L1, targetUserId);
     payloadJson.insert(
         "recipient_keys"_L1,

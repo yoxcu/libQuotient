@@ -445,6 +445,15 @@ private Q_SLOTS:
         QVERIFY(callKey);
         QCOMPARE(callKey->matrixType(), u"io.element.call.encryption_keys"_s);
         QCOMPARE(callKey->contentJson(), content);
+        // MSC4147: the sender's signed device keys
+        const auto senderDeviceKeys = callKey->fullJson()["sender_device_keys"_L1].toObject();
+        QCOMPARE(senderDeviceKeys["device_id"_L1].toString(), alice->deviceId());
+        const auto aliceEdKey = alice->d->encryptionData->olmAccount.identityKeys().ed25519;
+        QCOMPARE(senderDeviceKeys["keys"_L1]["ed25519:"_L1 + alice->deviceId()].toString(),
+                 aliceEdKey);
+        QVERIFY(ed25519VerifySignature(aliceEdKey, senderDeviceKeys,
+            senderDeviceKeys["signatures"_L1][alice->userId()]["ed25519:"_L1 + alice->deviceId()]
+                .toString()));
         const auto verification = decryptFor(bob, alice, verificationBody);
         QVERIFY(verification);
         QCOMPARE(verification->matrixType(), KeyVerificationRequestEvent::TypeId);
