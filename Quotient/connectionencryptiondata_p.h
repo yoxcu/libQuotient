@@ -41,6 +41,10 @@ namespace _impl {
         bool firstSync = true;
         QHash<QString, QHash<QString, bool>> selfVerifiedDevices;
         QHash<QString, QHash<QString, bool>> verifiedDevices;
+        //! A key query is running or its result is being handled
+        bool queryingKeys = false;
+        //! Users to query again when the running query has finished
+        QSet<QString> usersToQueryNext;
 
         void saveDevicesList();
         void loadDevicesList();

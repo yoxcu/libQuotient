@@ -507,6 +507,53 @@ private Q_SLOTS:
                          { "content"_L1, QJsonObject{ { "body"_L1, "Hi"_L1 } } } });
         QVERIFY(!bob->encryptionInfo(*plain, bobRoom));
     }
+
+    void keyShareDuringKeyQuery()
+    {
+        MockServer server;
+        auto* alice = makeConnection(u"@alice5:example.org"_s, u"ALICE5DEVICE"_s);
+        auto* bob = makeConnection(u"@bob5:example.org"_s, u"BOB5DEVICE"_s);
+        alice->d->data->setBaseUrl(server.url());
+        learnDeviceKeys(alice, bob);
+        learnDeviceKeys(bob, alice);
+        serveOneTimeKey(server, bob);
+        server.replies.insert(u"/sendToDevice/"_s, QJsonObject{});
+        auto& e2ee = *alice->d->encryptionData;
+
+        // A device list change starts a key query that is not answered yet
+        server.holdNext = u"/keys/query"_s;
+        e2ee.trackedUsers += bob->userId();
+        e2ee.outdatedUsers += bob->userId();
+        e2ee.loadOutdatedUserDevices();
+        QVERIFY(QTest::qWaitFor([&server] { return server.held.size() == 1; }));
+        // A room key share waits for that query; then a call key goes to an unknown device
+        QOlmOutboundGroupSession outbound;
+        e2ee.sendSessionKeyToDevices(u"!room5:example.org"_s, outbound,
+                                     { { bob->userId(), bob->deviceId() } });
+        const Connection::UsersToDevices unknown{ { bob->userId(), { u"UNKNOWN"_s } } };
+        auto future =
+            alice->sendEncryptedToDevices(u"io.element.call.encryption_keys"_s, {}, unknown);
+        QCOMPARE(server.count("/keys/query"_L1), 1); // The second query waits for the first one
+        server.release();
+        QVERIFY(QTest::qWaitFor([&future] { return future.isFinished(); }));
+        QVERIFY(future.result().has_value());
+        QCOMPARE(*future.result(), unknown);
+        QList<QJsonObject> queries;
+        for (const auto& [path, body] : server.requests)
+            if (path.contains("/keys/query"_L1))
+                queries.append(body);
+        QCOMPARE(queries.size(), 2);
+        QVERIFY(queries[1]["device_keys"_L1].toObject().contains(bob->userId()));
+
+        // The room key share was not lost
+        QVERIFY(QTest::qWaitFor([&server] { return server.count("/sendToDevice/"_L1) == 1; }));
+        const auto it = std::ranges::find_if(server.requests, [](const auto& r) {
+            return r.first.contains("/sendToDevice/m.room.encrypted/"_L1);
+        });
+        const auto roomKey = decryptFor(bob, alice, it->second);
+        QVERIFY(roomKey);
+        QCOMPARE(roomKey->matrixType(), RoomKeyEvent::TypeId);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestToDevice)

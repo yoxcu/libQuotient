@@ -308,15 +308,27 @@ void ConnectionEncryptionData::consumeDevicesList(const DevicesList& devicesList
 
 void ConnectionEncryptionData::loadOutdatedUserDevices()
 {
+    // Room key shares wait for the running query (sendSessionKeyToDevices()), so it must not be
+    // abandoned; query again after it instead
+    if (queryingKeys) {
+        usersToQueryNext += outdatedUsers;
+        return;
+    }
     QHash<QString, QStringList> users;
     for(const auto &user : outdatedUsers) {
         users[user] += QStringList();
     }
-    currentQueryKeysJob.abandon(); // Cancel network request explicitly
+    queryingKeys = true;
     currentQueryKeysJob = q->callApi<QueryKeysJob>(users).onResult(q, [this](QueryKeysJob* job) {
         if (job->status().good())
             handleQueryKeys(collectResponse(job));
 
+        queryingKeys = false;
+        if (const auto next = std::exchange(usersToQueryNext, {}) & trackedUsers; !next.isEmpty()) {
+            outdatedUsers += next;
+            loadOutdatedUserDevices(); // finishedQueryingKeys() comes after this query
+            return;
+        }
         emit q->finishedQueryingKeys();
     });
 }
