@@ -389,6 +389,13 @@ public:
     //! Returns true if this megolm session comes from a verified device
     bool isVerifiedSession(const QByteArray& megolmSessionId) const;
 
+    //! \brief Get the device that sent an encrypted room event and how much it is trusted
+    //!
+    //! \p event can be either the encrypted event or the event decrypted from it.
+    //! \return std::nullopt if the event was not encrypted or cannot be decrypted, or if \p room
+    //!         is null
+    std::optional<EncryptionInfo> encryptionInfo(const RoomEvent& event, const Room* room) const;
+
     //! Returns whether the device is verified
     bool isVerifiedDevice(const QString& userId, const QString& deviceId) const;
 

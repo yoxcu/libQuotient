@@ -5,7 +5,10 @@
 #include <Quotient/connection_p.h>
 #include <Quotient/connectiondata.h>
 #include <Quotient/connectionencryptiondata_p.h>
+#include <Quotient/e2ee/qolmoutboundsession.h>
 #include <Quotient/events/keyverificationevent.h>
+#include <Quotient/events/roomkeyevent.h>
+#include <Quotient/room.h>
 #include <Quotient/syncdata.h>
 
 #include <QtCore/QPointer>
@@ -382,6 +385,127 @@ private Q_SLOTS:
         const auto verification = decryptFor(bob, alice, verificationBody);
         QVERIFY(verification);
         QCOMPARE(verification->matrixType(), KeyVerificationRequestEvent::TypeId);
+    }
+
+    void roomEventEncryptionInfo()
+    {
+        MockServer server;
+        QVERIFY(server.isListening());
+        auto* alice = makeConnection(u"@alice3:example.org"_s, u"ALICE3DEVICE"_s);
+        auto* bob = makeConnection(u"@bob3:example.org"_s, u"BOB3DEVICE"_s);
+        alice->d->data->setBaseUrl(server.url());
+        learnDeviceKeys(alice, bob);
+        learnDeviceKeys(bob, alice);
+        serveOneTimeKey(server, bob);
+        server.replies.insert(u"/sendToDevice/"_s, QJsonObject{});
+
+        // Alice shares a megolm session with Bob over Olm
+        const auto roomId = u"!room:example.org"_s;
+        auto* bobRoom = bob->provideRoom(roomId, JoinState::Join);
+        QVERIFY(bobRoom != nullptr);
+        QOlmOutboundGroupSession outbound;
+        const auto sessionId = QString::fromLatin1(outbound.sessionId());
+        const RoomKeyEvent roomKey(MegolmV1AesSha2AlgoKey, roomId, sessionId,
+                                   QString::fromLatin1(outbound.sessionKey()));
+        auto future = alice->sendEncryptedToDevices(RoomKeyEvent::TypeId, roomKey.contentJson(),
+                                                    { { bob->userId(), { bob->deviceId() } } });
+        QVERIFY(QTest::qWaitFor([&future] { return future.isFinished(); }));
+        QVERIFY(future.result().has_value() && future.result()->isEmpty());
+        bob->d->encryptionData->consumeToDeviceEvent(loadEvent<Event>(
+            QJsonObject{ { "type"_L1, "m.room.encrypted"_L1 },
+                         { "sender"_L1, alice->userId() },
+                         { "content"_L1, messageFor(server.requests.last().second, bob) } }));
+
+        const auto encryptedJson = [&](QOlmOutboundGroupSession& session, const QString& eventId) {
+            const QJsonObject payload{ { "type"_L1, "m.room.message"_L1 },
+                                       { "room_id"_L1, roomId },
+                                       { "content"_L1, QJsonObject{ { "msgtype"_L1, "m.text"_L1 },
+                                                                    { "body"_L1, "Hi"_L1 } } } };
+            return QJsonObject{
+                { "type"_L1, "m.room.encrypted"_L1 },
+                { "event_id"_L1, eventId },
+                { "sender"_L1, alice->userId() },
+                { "origin_server_ts"_L1, 1 },
+                { "room_id"_L1, roomId },
+                { "content"_L1,
+                  QJsonObject{ { "algorithm"_L1, MegolmV1AesSha2AlgoKey },
+                               { "ciphertext"_L1,
+                                 QString::fromLatin1(session.encrypt(
+                                     QJsonDocument(payload).toJson(QJsonDocument::Compact))) },
+                               { "session_id"_L1, QString::fromLatin1(session.sessionId()) },
+                               { "sender_key"_L1, alice->olmAccount()->identityKeys().curve25519 },
+                               { "device_id"_L1, alice->deviceId() } } }
+            };
+        };
+        auto encrypted = loadEvent<EncryptedEvent>(encryptedJson(outbound, u"$e1"_s));
+        auto decrypted = bobRoom->decryptMessage(*encrypted);
+        QVERIFY(decrypted != nullptr);
+        decrypted->setOriginalEvent(std::move(encrypted));
+        for (const auto* e : { static_cast<const RoomEvent*>(decrypted.get()),
+                               static_cast<const RoomEvent*>(decrypted->originalEvent()) }) {
+            const auto info = bob->encryptionInfo(*e, bobRoom);
+            QVERIFY(info.has_value());
+            QCOMPARE(info->senderDeviceId, alice->deviceId());
+            QCOMPARE(info->senderTrust, SenderTrust::UnsignedDevice);
+        }
+        bob->database()->setSessionVerified("ed25519:"_L1 + alice->deviceId());
+        QCOMPARE(bob->encryptionInfo(*decrypted, bobRoom)->senderTrust, SenderTrust::Verified);
+
+        // Cross-signed by its owner, whose identity is not verified
+        auto* db = bob->database();
+        auto selfSigned = db->prepareQuery(
+            "UPDATE tracked_devices SET verified=false, selfVerified=true WHERE matrixId=:userId;"_L1);
+        selfSigned.bindValue(":userId"_L1, alice->userId());
+        db->execute(selfSigned);
+        QCOMPARE(bob->encryptionInfo(*decrypted, bobRoom)->senderTrust,
+                 SenderTrust::UnverifiedIdentity);
+
+        // The other sources of a session, as 0.9 stores them
+        const auto setSource = [db, &sessionId](const QString& olmSessionId,
+                                                const QString& senderKey) {
+            auto query = db->prepareQuery(
+                "UPDATE inbound_megolm_sessions SET olmSessionId=:olmSessionId, senderKey=:senderKey WHERE sessionId=:sessionId;"_L1);
+            query.bindValue(":olmSessionId"_L1, olmSessionId);
+            query.bindValue(":senderKey"_L1, senderKey);
+            query.bindValue(":sessionId"_L1, sessionId.toLatin1());
+            db->execute(query);
+        };
+        const auto infoFor = [bob, bobRoom](const RoomEvent& e) {
+            const auto info = bob->encryptionInfo(e, bobRoom);
+            return info ? std::pair{ info->senderDeviceId, info->senderTrust }
+                        : std::pair{ u"(none)"_s, SenderTrust::UnknownDevice };
+        };
+        const auto aliceKey = alice->olmAccount()->identityKeys().curve25519;
+        const auto otherKey = bob->olmAccount()->identityKeys().curve25519;
+        setSource(u"BACKUP"_s, aliceKey);
+        QCOMPARE(infoFor(*decrypted), std::pair(alice->deviceId(), SenderTrust::InsecureSource));
+        setSource(u"BACKUP_VERIFIED"_s, aliceKey);
+        QCOMPARE(infoFor(*decrypted), std::pair(alice->deviceId(), SenderTrust::Verified));
+        // A backup key that is not one of the sender's devices is never Verified
+        setSource(u"BACKUP_VERIFIED"_s, otherKey);
+        QCOMPARE(infoFor(*decrypted), std::pair(QString(), SenderTrust::UnknownDevice));
+        setSource(u"SELF"_s, aliceKey);
+        QCOMPARE(infoFor(*decrypted), std::pair(QString(), SenderTrust::MismatchedSender));
+        auto ownJson = encryptedJson(outbound, u"$e4"_s);
+        ownJson.insert("sender"_L1, bob->userId());
+        QCOMPARE(infoFor(*loadEvent<EncryptedEvent>(ownJson)),
+                 std::pair(bob->deviceId(), SenderTrust::Verified));
+        setSource(u"OLMSESSION"_s, otherKey); // Not a device of the sender
+        QCOMPARE(infoFor(*decrypted), std::pair(QString(), SenderTrust::UnknownDevice));
+
+        // No room, a session of another room, an unknown session, an unencrypted event
+        QVERIFY(!bob->encryptionInfo(*decrypted, nullptr));
+        QVERIFY(!bob->encryptionInfo(*decrypted,
+                                     bob->provideRoom(u"!other:example.org"_s, JoinState::Join)));
+        QOlmOutboundGroupSession unknown;
+        QVERIFY(!bob->encryptionInfo(*loadEvent<EncryptedEvent>(encryptedJson(unknown, u"$e2"_s)),
+                                     bobRoom));
+        const auto plain = loadEvent<RoomEvent>(
+            QJsonObject{ { "type"_L1, "m.room.message"_L1 },
+                         { "event_id"_L1, "$e3"_L1 },
+                         { "sender"_L1, alice->userId() },
+                         { "content"_L1, QJsonObject{ { "body"_L1, "Hi"_L1 } } } });
+        QVERIFY(!bob->encryptionInfo(*plain, bobRoom));
     }
 };
 

@@ -81,6 +81,8 @@ namespace _impl {
         QFuture<std::expected<Connection::UsersToDevices, BaseJob::Status>> sendEncryptedToDevices(
             const QString& eventType, const QJsonObject& content,
             const Connection::UsersToDevices& devices);
+        std::optional<EncryptionInfo> roomEventEncryptionInfo(const EncryptedEvent& event,
+                                                              const QString& roomId) const;
 
         template <typename... ArgTs>
         KeyVerificationSession* setupKeyVerificationSession(

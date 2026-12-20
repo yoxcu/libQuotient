@@ -1952,6 +1952,19 @@ bool Connection::isVerifiedSession(const QByteArray& megolmSessionId) const
     return query.value("verified"_L1).toBool() || (isUserVerified(userId) && query.value("selfVerified"_L1).toBool());
 }
 
+std::optional<EncryptionInfo> Connection::encryptionInfo(const RoomEvent& event,
+                                                         const Room* room) const
+{
+    if (!d->encryptionData || !room)
+        return std::nullopt;
+    const auto* encryptedEvent = event.is<EncryptedEvent>()
+                                     ? static_cast<const EncryptedEvent*>(&event)
+                                     : event.originalEvent();
+    if (!encryptedEvent)
+        return std::nullopt;
+    return d->encryptionData->roomEventEncryptionInfo(*encryptedEvent, room->id());
+}
+
 QString Connection::masterKeyForUser(const QString& userId) const
 {
     auto query = database()->prepareQuery("SELECT key FROM master_keys WHERE userId=:userId"_L1);

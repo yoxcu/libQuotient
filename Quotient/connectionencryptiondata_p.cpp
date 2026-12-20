@@ -436,6 +436,33 @@ SenderTrust ConnectionEncryptionData::senderTrust(const QString& userId,
                                                    : SenderTrust::UnsignedDevice;
 }
 
+std::optional<EncryptionInfo> ConnectionEncryptionData::roomEventEncryptionInfo(
+    const EncryptedEvent& event, const QString& roomId) const
+{
+    auto query = database.prepareQuery(
+        "SELECT olmSessionId, senderKey FROM inbound_megolm_sessions WHERE roomId=:roomId AND sessionId=:sessionId;"_L1);
+    query.bindValue(":roomId"_L1, roomId);
+    query.bindValue(":sessionId"_L1, event.sessionId().toLatin1());
+    database.execute(query);
+    if (!query.next())
+        return std::nullopt; // No key for this session
+    const auto olmSessionId = query.value("olmSessionId"_L1).toString();
+    const auto senderId = event.senderId();
+    if (olmSessionId == "SELF"_L1) { // Our own outbound session
+        if (senderId != q->userId())
+            return EncryptionInfo{ {}, SenderTrust::MismatchedSender };
+        return EncryptionInfo{ q->deviceId(), SenderTrust::Verified };
+    }
+    const auto deviceId = deviceIdForCurveKey(senderId, query.value("senderKey"_L1).toString());
+    // Keys from the backup were not sent by the device itself; 0.9 does not check their sender
+    if (olmSessionId == "BACKUP_VERIFIED"_L1)
+        return EncryptionInfo{ deviceId, deviceId.isEmpty() ? SenderTrust::UnknownDevice
+                                                            : SenderTrust::Verified };
+    if (olmSessionId == "BACKUP"_L1)
+        return EncryptionInfo{ deviceId, SenderTrust::InsecureSource };
+    return EncryptionInfo{ deviceId, senderTrust(senderId, deviceId) };
+}
+
 QString ConnectionEncryptionData::deviceIdForCurveKey(const QString& userId,
                                                       const QString& curveKey) const
 {
