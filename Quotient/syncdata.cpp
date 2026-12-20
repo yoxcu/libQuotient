@@ -64,6 +64,11 @@ SyncRoomData::SyncRoomData(QString roomId_, JoinState joinState, const QJsonObje
     , state(load<StateEvents>(roomJson,
                               joinState == JoinState::Invite ? "invite_state"_L1 : "state"_L1))
 {
+    // Servers that know use_state_after send state_after instead of state
+    if (joinState != JoinState::Invite && roomJson.contains("state_after"_L1)) {
+        state = load<StateEvents>(roomJson, "state_after"_L1);
+        stateAfter = true;
+    }
     switch (joinState) {
     case JoinState::Join:
         ephemeral = load<Events>(roomJson, "ephemeral"_L1);

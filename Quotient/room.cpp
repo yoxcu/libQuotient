@@ -258,7 +258,7 @@ public:
                 addRelation(*reaction);
     }
 
-    Changes addNewMessageEvents(RoomEvents&& events);
+    Changes addNewMessageEvents(RoomEvents&& events, bool applyState = true);
     std::pair<Changes, rev_iter_t> addHistoricalMessageEvents(RoomEvents&& events);
 
     Changes updateStatsFromSyncData(const SyncRoomData &data, bool fromCache);
@@ -1980,9 +1980,11 @@ void Room::updateData(SyncRoomData&& data, bool fromCache)
 
     Changes roomChanges {};
     // The order of calculation is important - don't merge the lines!
+    // state_after is the state at the end of the timeline; it is applied first all the same
+    const auto applyTimelineState = !data.stateAfter;
     roomChanges |= d->updateStateFrom(std::move(data.state));
     roomChanges |= d->setSummary(std::move(data.summary));
-    roomChanges |= d->addNewMessageEvents(std::move(data.timeline));
+    roomChanges |= d->addNewMessageEvents(std::move(data.timeline), applyTimelineState);
 
     for (auto&& ephemeralEvent : data.ephemeral)
         roomChanges |= processEphemeralEvent(std::move(ephemeralEvent));
@@ -2862,7 +2864,7 @@ Room::Timeline::size_type Room::Private::mergePendingEvent(PendingEvents::iterat
     return insertedSize;
 }
 
-Room::Changes Room::Private::addNewMessageEvents(RoomEvents&& events)
+Room::Changes Room::Private::addNewMessageEvents(RoomEvents&& events, bool applyState)
 {
     dropExtraneousEvents(events);
     if (events.empty())
@@ -2880,8 +2882,9 @@ Room::Changes Room::Private::addNewMessageEvents(RoomEvents&& events)
     // postulate that the current state is only current between syncs but not
     // within a sync.
     Changes roomChanges {};
-    for (const auto& eptr : events)
-        roomChanges |= q->processStateEvent(*eptr);
+    if (applyState)
+        for (const auto& eptr : events)
+            roomChanges |= q->processStateEvent(*eptr);
 
     auto timelineSize = timeline.size();
     size_t totalInserted = 0;

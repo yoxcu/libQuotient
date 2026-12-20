@@ -16,6 +16,8 @@ SyncJob::SyncJob(const QString& since, const QString& filter, int timeout, const
     QUrlQuery query;
     addParam<IfNotEmpty>(query, u"filter"_s, filter);
     addParam<IfNotEmpty>(query, u"set_presence"_s, presence);
+    // With forks in the room graph, "state" can hold older state than the client has
+    query.addQueryItem(u"use_state_after"_s, u"true"_s);
     using namespace std::chrono_literals;
     // Add time for the request roundtrip on top of the server-side timeout specified above
     JobBackoffStrategy backoffStrategy { { defaultTimeout + 10s }, { 2s, 5s, 15s }, std::nullopt };

@@ -604,6 +604,51 @@ private Q_SLOTS:
         QVERIFY(roomKey);
         QCOMPARE(roomKey->matrixType(), RoomKeyEvent::TypeId);
     }
+
+    void stateAfter()
+    {
+        auto* c = makeConnection(u"@state:example.org"_s, u"STATEDEVICE"_s, false);
+        const auto roomId = u"!state:example.org"_s;
+        const auto type = u"org.example.state"_s;
+        const auto stateEvent = [&type](const QString& id, int value) {
+            return QJsonObject{ { "type"_L1, type },
+                                { "state_key"_L1, ""_L1 },
+                                { "event_id"_L1, id },
+                                { "sender"_L1, "@carol:example.org"_L1 },
+                                { "origin_server_ts"_L1, 1000 + value },
+                                { "content"_L1, QJsonObject{ { "value"_L1, value } } } };
+        };
+        const auto sync = [c, &roomId](const QString& stateKey, const QJsonArray& state,
+                                       const QJsonArray& timeline) {
+            SyncData data;
+            data.parseJson(QJsonObject{
+                { "next_batch"_L1, "s1"_L1 },
+                { "rooms"_L1,
+                  QJsonObject{ { "join"_L1,
+                                 QJsonObject{ { roomId,
+                                                QJsonObject{ { stateKey, QJsonObject{ { "events"_L1, state } } },
+                                                             { "timeline"_L1,
+                                                               QJsonObject{ { "events"_L1, timeline } } } } } } } } } });
+            c->onSyncSuccess(std::move(data));
+            QCoreApplication::processEvents(); // rooms are updated queued
+        };
+        const auto current = [c, &roomId, &type] {
+            const auto* event = c->room(roomId)->currentState().get(type, {});
+            return event ? event->id() : QString();
+        };
+
+        // "state" is the state before the timeline
+        sync(u"state"_s, { stateEvent(u"$1"_s, 1) }, { stateEvent(u"$2"_s, 2) });
+        QCOMPARE(current(), u"$2"_s);
+        // state_after wins over the timeline: with a fork in the room graph the
+        // last event in the timeline is not always the current state
+        sync(u"state_after"_s, { stateEvent(u"$3"_s, 3) }, { stateEvent(u"$4"_s, 4) });
+        QCOMPARE(current(), u"$3"_s);
+        // An empty state_after leaves the state as it is
+        sync(u"state_after"_s, {}, { stateEvent(u"$5"_s, 5) });
+        QCOMPARE(current(), u"$3"_s);
+        QCOMPARE(c->room(roomId)->messageEvents().size(), 3);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestToDevice)

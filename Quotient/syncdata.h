@@ -72,6 +72,11 @@ public:
     std::optional<int> partiallyReadCount;
     std::optional<int> unreadCount;
     std::optional<int> highlightCount;
+    //! \brief Whether `state` is the state at the end of the timeline (MSC4222)
+    //!
+    //! Then it holds every state change, the timeline included; state events in the timeline do
+    //! not change the room state.
+    bool stateAfter = false;
 
     SyncRoomData(QString roomId, JoinState joinState,
                  const QJsonObject& roomJson);
