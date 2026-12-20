@@ -1993,6 +1993,12 @@ bool Connection::isVerifiedDevice(const QString& userId, const QString& deviceId
     return query.value("verified"_L1).toBool() || (isUserVerified(userId) && query.value("selfVerified"_L1).toBool());
 }
 
+SenderTrust Connection::deviceTrust(const QString& userId, const QString& deviceId) const
+{
+    return d->encryptionData ? d->encryptionData->senderTrust(userId, deviceId)
+                             : SenderTrust::UnknownDevice;
+}
+
 bool Connection::isKnownE2eeCapableDevice(const QString& userId, const QString& deviceId) const
 {
     auto query = database()->prepareQuery("SELECT verified FROM tracked_devices WHERE deviceId=:deviceId AND matrixId=:matrixId;"_L1);

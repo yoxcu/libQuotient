@@ -292,6 +292,7 @@ private Q_SLOTS:
         QVERIFY(received[0].info);
         QCOMPARE(received[0].info->senderDeviceId, alice->deviceId());
         QCOMPARE(received[0].info->senderTrust, SenderTrust::UnsignedDevice);
+        QCOMPARE(bob->deviceTrust(alice->userId(), alice->deviceId()), SenderTrust::UnsignedDevice);
 
         // The session exists now: no second claim
         const Connection::UsersToDevices bobOnly{ { bob->userId(), { bob->deviceId() } } };
@@ -306,6 +307,7 @@ private Q_SLOTS:
         QCOMPARE(received.size(), 2);
         QCOMPARE(received[1].content, content);
         QCOMPARE(received[1].info->senderTrust, SenderTrust::Verified);
+        QCOMPARE(bob->deviceTrust(alice->userId(), alice->deviceId()), SenderTrust::Verified);
 
         // Events that the library handles itself are not passed on
         future = alice->sendEncryptedToDevices(u"m.dummy"_s, {}, bobOnly);
@@ -506,6 +508,54 @@ private Q_SLOTS:
                          { "sender"_L1, alice->userId() },
                          { "content"_L1, QJsonObject{ { "body"_L1, "Hi"_L1 } } } });
         QVERIFY(!bob->encryptionInfo(*plain, bobRoom));
+    }
+
+    void deviceTrust()
+    {
+        auto path = QString::fromUtf8(__FILE__);
+        QFile file(path.left(path.lastIndexOf(QDir::separator())) + "/cross_signing_data.json"_L1);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        auto keys = QJsonDocument::fromJson(file.readAll()).object();
+        const auto load = [](Connection* c, const QJsonObject& json) {
+            auto jobMock = Mocked<QueryKeysJob>(QHash<QString, QStringList>{});
+            jobMock.setResult(QJsonDocument(json));
+            c->d->encryptionData->handleQueryKeys(collectResponse(&jobMock));
+        };
+        const auto own = u"@tobiasfella:kde.org"_s;
+        const auto aloy = u"@aloy:kde.org"_s;
+        const auto carl = u"@carl:kde.org"_s;
+        auto* c = makeConnection(own, u"OWNDEVICE"_s);
+        load(c, keys);
+
+        QCOMPARE(c->deviceTrust(own, u"OWNDEVICE"_s), SenderTrust::Verified);
+        QCOMPARE(c->deviceTrust(carl, u"DCVUBIMZJJ"_s), SenderTrust::UnverifiedIdentity);
+        QCOMPARE(c->deviceTrust(aloy, u"BUJGIJTVJB"_s), SenderTrust::UnverifiedIdentity);
+        QCOMPARE(c->deviceTrust(aloy, u"VJIBVDKIST"_s), SenderTrust::UnsignedDevice);
+        QCOMPARE(c->deviceTrust(aloy, u"NOSUCHDEVICE"_s), SenderTrust::UnknownDevice);
+        QCOMPARE(c->deviceTrust(aloy, {}), SenderTrust::UnknownDevice);
+        QCOMPARE(c->deviceTrust(u"@nobody:kde.org"_s, u"NOSUCHDEVICE"_s),
+                 SenderTrust::UnknownDevice);
+
+        // Our identity is verified and has signed aloy's, not carl's
+        c->database()->setMasterKeyVerified("iiNvK2+mJtBXj6t+FVnaPBZ4e/M/n84wPJBfUVN38OE"_L1);
+        load(c, keys);
+        QCOMPARE(c->deviceTrust(own, u"LTLVYDIVMO"_s), SenderTrust::Verified);
+        QCOMPARE(c->deviceTrust(aloy, u"BUJGIJTVJB"_s), SenderTrust::Verified);
+        QCOMPARE(c->deviceTrust(aloy, u"VJIBVDKIST"_s), SenderTrust::UnsignedDevice);
+        QCOMPARE(c->deviceTrust(carl, u"DCVUBIMZJJ"_s), SenderTrust::UnverifiedIdentity);
+
+        // aloy's identity changes: 0.9 has no VerificationViolation, it resets the trust
+        auto masterKeys = keys["master_keys"_L1].toObject();
+        auto aloyKey = masterKeys[aloy].toObject();
+        aloyKey["keys"_L1] = QJsonObject{ { "ed25519:bmV3"_L1, "bmV3"_L1 } };
+        masterKeys[aloy] = aloyKey;
+        keys["master_keys"_L1] = masterKeys;
+        load(c, keys);
+        QCOMPARE(c->deviceTrust(aloy, u"BUJGIJTVJB"_s), SenderTrust::UnsignedDevice);
+
+        auto* noE2ee = makeConnection(u"@noe2ee3:example.org"_s, u"NOE2EEDEVICE"_s, false);
+        QCOMPARE(noE2ee->deviceTrust(noE2ee->userId(), noE2ee->deviceId()),
+                 SenderTrust::UnknownDevice);
     }
 
     void keyShareDuringKeyQuery()

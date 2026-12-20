@@ -87,6 +87,7 @@ namespace _impl {
             const Connection::UsersToDevices& devices);
         std::optional<EncryptionInfo> roomEventEncryptionInfo(const EncryptedEvent& event,
                                                               const QString& roomId) const;
+        SenderTrust senderTrust(const QString& userId, const QString& deviceId) const;
 
         template <typename... ArgTs>
         KeyVerificationSession* setupKeyVerificationSession(
@@ -124,7 +125,6 @@ namespace _impl {
         bool processIfVerificationEvent(const Event& evt, bool encrypted);
         void handleEncryptedToDeviceEvent(const EncryptedEvent& event);
         QString deviceIdForCurveKey(const QString& userId, const QString& curveKey) const;
-        SenderTrust senderTrust(const QString& userId, const QString& deviceId) const;
 
         //! Claim one-time keys and create Olm sessions for the devices that have none
         void ensureOlmSessions(const QMultiHash<QString, QString>& devices,

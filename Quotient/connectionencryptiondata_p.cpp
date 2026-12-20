@@ -435,6 +435,8 @@ SenderTrust ConnectionEncryptionData::senderTrust(const QString& userId,
 {
     if (deviceId.isEmpty())
         return SenderTrust::UnknownDevice;
+    if (userId == q->userId() && deviceId == q->deviceId())
+        return SenderTrust::Verified; // Like the Rust SDK and our own sessions in encryptionInfo()
     auto query = database.prepareQuery(
         "SELECT selfVerified FROM tracked_devices WHERE matrixId=:matrixId AND deviceId=:deviceId;"_L1);
     query.bindValue(":matrixId"_L1, userId);

@@ -399,6 +399,14 @@ public:
     //! Returns whether the device is verified
     bool isVerifiedDevice(const QString& userId, const QString& deviceId) const;
 
+    //! \brief Get how much a device is trusted now
+    //!
+    //! The values are the same as in EncryptionInfo, but for now instead of the time an event was
+    //! decrypted, e.g. to check a device again after its keys have been queried.
+    //! InsecureSource and MismatchedSender describe events and are not returned here.
+    //! \return SenderTrust::UnknownDevice if the device is not known
+    SenderTrust deviceTrust(const QString& userId, const QString& deviceId) const;
+
     //! \brief Returns whether the device is known and supports end-to-end encryption.
     //!
     //! This might give unexpected results for users we're not tracking,
