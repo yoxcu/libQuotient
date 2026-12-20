@@ -10,6 +10,9 @@
 #include <Quotient/events/roomkeyevent.h>
 #include <Quotient/room.h>
 #include <Quotient/syncdata.h>
+#include <Quotient/e2ee/cryptoutils.h>
+
+#include <olm/pk.h>
 
 #include <QtCore/QPointer>
 #include <QtCore/QStandardPaths>
@@ -180,6 +183,64 @@ class TestToDevice : public QObject {
     }
 
     QList<Received> received;
+
+    // Gives \p userId a new master and self-signing key in a /keys/query
+    // answer, and signs \p deviceId with it
+    static void replaceIdentity(QJsonObject& keys, const QString& userId, const QString& deviceId,
+                                char seedByte)
+    {
+        const auto keyPair = [](char byte) {
+            const QByteArray seed(int(olm_pk_signing_seed_length()), byte);
+            QByteArray publicKey(int(olm_pk_signing_public_key_length()), 0);
+            auto* signing = olm_pk_signing(new uint8_t[olm_pk_signing_size()]);
+            olm_pk_signing_key_from_seed(signing, publicKey.data(), size_t(publicKey.size()),
+                                         seed.data(), size_t(seed.size()));
+            olm_clear_pk_signing(signing);
+            delete[] reinterpret_cast<uint8_t*>(signing);
+            return std::pair{ seed, QString::fromLatin1(publicKey) };
+        };
+        const auto signedBy = [&userId](QJsonObject object, const std::pair<QByteArray, QString>& key) {
+            object.remove("signatures"_L1);
+            const auto signature =
+                sign(key.first, QJsonDocument(object).toJson(QJsonDocument::Compact));
+            object["signatures"_L1] = QJsonObject{
+                { userId, QJsonObject{ { "ed25519:"_L1 + key.second, QString::fromLatin1(signature) } } }
+            };
+            return object;
+        };
+        const auto master = keyPair(seedByte);
+        const auto selfSigning = keyPair(char(seedByte + 100));
+        const auto crossSigningKey = [&userId](const QString& usage, const QString& key) {
+            return QJsonObject{ { "user_id"_L1, userId },
+                                { "usage"_L1, QJsonArray{ usage } },
+                                { "keys"_L1, QJsonObject{ { "ed25519:"_L1 + key, key } } } };
+        };
+        auto masterKeys = keys["master_keys"_L1].toObject();
+        masterKeys[userId] = crossSigningKey(u"master"_s, master.second);
+        keys["master_keys"_L1] = masterKeys;
+        auto selfSigningKeys = keys["self_signing_keys"_L1].toObject();
+        selfSigningKeys[userId] = signedBy(crossSigningKey(u"self_signing"_s, selfSigning.second), master);
+        keys["self_signing_keys"_L1] = selfSigningKeys;
+
+        auto deviceKeys = keys["device_keys"_L1].toObject();
+        auto devices = deviceKeys[userId].toObject();
+        const auto device = devices[deviceId].toObject();
+        // As the client checks it: the DeviceKeys fields only
+        QJsonObject toSign;
+        for (const auto field : { "algorithms"_L1, "device_id"_L1, "keys"_L1, "user_id"_L1 })
+            toSign[field] = device[field];
+        auto resigned = signedBy(toSign, selfSigning);
+        // Keep the device's own signature
+        auto signatures = resigned["signatures"_L1].toObject();
+        auto userSignatures = signatures[userId].toObject();
+        const auto ownKey = "ed25519:"_L1 + deviceId;
+        userSignatures[ownKey] = device["signatures"_L1][userId][ownKey];
+        signatures[userId] = userSignatures;
+        resigned["signatures"_L1] = signatures;
+        devices[deviceId] = resigned;
+        deviceKeys[userId] = devices;
+        keys["device_keys"_L1] = deviceKeys;
+    }
 
 private Q_SLOTS:
     void initTestCase()
@@ -544,7 +605,26 @@ private Q_SLOTS:
         QCOMPARE(c->deviceTrust(aloy, u"VJIBVDKIST"_s), SenderTrust::UnsignedDevice);
         QCOMPARE(c->deviceTrust(carl, u"DCVUBIMZJJ"_s), SenderTrust::UnverifiedIdentity);
 
-        // aloy's identity changes: 0.9 has no VerificationViolation, it resets the trust
+        // carl's identity, never verified, is replaced by a valid new one
+        auto changed = keys;
+        replaceIdentity(changed, carl, u"DCVUBIMZJJ"_s, 1);
+        load(c, changed);
+        QCOMPARE(c->deviceTrust(carl, u"DCVUBIMZJJ"_s), SenderTrust::UnverifiedIdentity);
+
+        // aloy's verified identity is replaced by a valid new one that signs the device
+        replaceIdentity(changed, aloy, u"BUJGIJTVJB"_s, 2);
+        load(c, changed);
+        QCOMPARE(c->deviceTrust(aloy, u"BUJGIJTVJB"_s), SenderTrust::VerificationViolation);
+        QCOMPARE(c->deviceTrust(aloy, u"VJIBVDKIST"_s), SenderTrust::UnsignedDevice);
+        // Still after the next query
+        load(c, changed);
+        QCOMPARE(c->deviceTrust(aloy, u"BUJGIJTVJB"_s), SenderTrust::VerificationViolation);
+        // Until the new identity is verified
+        c->database()->setMasterKeyVerified(
+            changed["master_keys"_L1][aloy]["keys"_L1].toObject().begin()->toString());
+        QCOMPARE(c->deviceTrust(aloy, u"BUJGIJTVJB"_s), SenderTrust::Verified);
+
+        // A key that signs nothing leaves the devices unsigned
         auto masterKeys = keys["master_keys"_L1].toObject();
         auto aloyKey = masterKeys[aloy].toObject();
         aloyKey["keys"_L1] = QJsonObject{ { "ed25519:bmV3"_L1, "bmV3"_L1 } };

@@ -446,8 +446,18 @@ SenderTrust ConnectionEncryptionData::senderTrust(const QString& userId,
         return SenderTrust::UnknownDevice;
     if (q->isVerifiedDevice(userId, deviceId))
         return SenderTrust::Verified;
-    return query.value("selfVerified"_L1).toBool() ? SenderTrust::UnverifiedIdentity
-                                                   : SenderTrust::UnsignedDevice;
+    if (!query.value("selfVerified"_L1).toBool())
+        return SenderTrust::UnsignedDevice;
+    return hasIdentityViolation(userId) ? SenderTrust::VerificationViolation
+                                        : SenderTrust::UnverifiedIdentity;
+}
+
+bool ConnectionEncryptionData::hasIdentityViolation(const QString& userId) const
+{
+    auto query = database.prepareQuery("SELECT userId FROM identity_violations WHERE userId=:userId;"_L1);
+    query.bindValue(":userId"_L1, userId);
+    database.execute(query);
+    return query.next();
 }
 
 std::optional<EncryptionInfo> ConnectionEncryptionData::roomEventEncryptionInfo(
@@ -505,6 +515,12 @@ void ConnectionEncryptionData::handleMasterKeys(const QHash<QString, CrossSignin
                 continue;
             }
             qCWarning(E2EE) << "New master key for" << key.userId;
+            // Devices signed by the new identity must not look like before
+            if (checkQuery.value("verified"_L1).toBool() && !hasIdentityViolation(userId)) {
+                auto query = database.prepareQuery("INSERT INTO identity_violations(userId) VALUES(:userId);"_L1);
+                query.bindValue(":userId"_L1, userId);
+                database.execute(query);
+            }
             auto query = database.prepareQuery(
                 "UPDATE tracked_devices SET verified=0, selfVerified=0 WHERE matrixId=:matrixId;"_L1);
             query.bindValue(":matrixId"_L1, userId);

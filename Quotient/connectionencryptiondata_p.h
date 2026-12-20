@@ -88,6 +88,8 @@ namespace _impl {
         std::optional<EncryptionInfo> roomEventEncryptionInfo(const EncryptedEvent& event,
                                                               const QString& roomId) const;
         SenderTrust senderTrust(const QString& userId, const QString& deviceId) const;
+        //! The user's identity was verified and has been replaced since
+        bool hasIdentityViolation(const QString& userId) const;
 
         template <typename... ArgTs>
         KeyVerificationSession* setupKeyVerificationSession(

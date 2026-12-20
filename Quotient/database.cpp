@@ -47,6 +47,9 @@ Database::Database(const QString& userId, const QString& deviceId,
     case 8: migrateTo9(); [[fallthrough]];
     case 9: migrateTo10();
     }
+    // Users whose verified identity was replaced. Kept out of the version
+    // numbering so it cannot clash with a later 0.9 migration.
+    execute(u"CREATE TABLE IF NOT EXISTS identity_violations (userId TEXT);"_s);
 }
 
 int Database::version()
@@ -304,7 +307,8 @@ void Database::clear()
                       u"DELETE FROM group_session_record_index;"_s, //
                       u"DELETE FROM master_keys;"_s, //
                       u"DELETE FROM self_signing_keys;"_s, //
-                      u"DELETE FROM user_signing_keys;"_s })
+                      u"DELETE FROM user_signing_keys;"_s, //
+                      u"DELETE FROM identity_violations;"_s })
         execute(q);
     commit();
 
@@ -628,6 +632,10 @@ QByteArray Database::loadEncrypted(const QString& name)
 void Database::setMasterKeyVerified(const QString& masterKey)
 {
     auto query = prepareQuery(u"UPDATE master_keys SET verified=true WHERE key=:key;"_s);
+    query.bindValue(u":key"_s, masterKey);
+    execute(query);
+    // The new identity is verified now
+    query = prepareQuery(u"DELETE FROM identity_violations WHERE userId IN (SELECT userId FROM master_keys WHERE key=:key);"_s);
     query.bindValue(u":key"_s, masterKey);
     execute(query);
 }
