@@ -14,6 +14,7 @@
 #include "csapi/login.h"
 #include "csapi/content-repo.h"
 
+#include "e2ee/e2ee_common.h"
 #include "e2ee/qolmoutboundsession.h"
 
 #include "events/accountdataevents.h"
@@ -25,11 +26,13 @@
 #include <QtCore/QSize>
 #include <QtCore/QUrl>
 
+#include <expected>
 #include <functional>
 
 Q_DECLARE_METATYPE(Quotient::GetLoginFlowsJob::LoginFlow)
 
 class TestCrossSigning;
+class TestToDevice;
 
 namespace Quotient {
 
@@ -150,6 +153,7 @@ class QUOTIENT_API Connection : public QObject {
 
 public:
     using UsersToDevicesToContent = QHash<QString, QHash<QString, QJsonObject>>;
+    using UsersToDevices = QHash<QString, QStringList>;
 
     enum RoomVisibility {
         PublishRoom,
@@ -371,6 +375,16 @@ public:
     // This assumes that an olm session already exists. If it doesn't, no message is sent.
     void sendToDevice(const QString& targetUserId, const QString& targetDeviceId,
                       const Event& event, bool encrypted);
+
+    //! \brief Send an Olm-encrypted to-device event to the given devices
+    //!
+    //! Fetches missing device keys and sets up missing Olm sessions (claiming one-time keys)
+    //! before encrypting \p content for each device.
+    //! \param devices the device ids to send the event to, by user id
+    //! \return a future with the devices the event could not be encrypted for (empty if it went
+    //!         to all devices), or with the status of the failed send request
+    QFuture<std::expected<UsersToDevices, BaseJob::Status>> sendEncryptedToDevices(
+        const QString& eventType, const QJsonObject& content, const UsersToDevices& devices);
 
     //! Returns true if this megolm session comes from a verified device
     bool isVerifiedSession(const QByteArray& megolmSessionId) const;
@@ -979,7 +993,18 @@ Q_SIGNALS:
     //! This does not mean that the server was reached, a sync was performed, or the state cache was loaded.
     void ready();
 
+    //! \brief A to-device event that the library does not handle itself has arrived
+    //!
+    //! Encrypted events are delivered decrypted; events that could not be decrypted are not
+    //! delivered. \p event is only valid during the signal emission.
+    //! \param senderId the user who sent the event
+    //! \param encryptionInfo the sending device and its trust if the event was encrypted,
+    //!                       std::nullopt if it was sent in clear
+    void toDeviceEventReceived(const Quotient::Event& event, const QString& senderId,
+                               const std::optional<Quotient::EncryptionInfo>& encryptionInfo);
+
     friend class ::TestCrossSigning;
+    friend class ::TestToDevice;
 protected:
     //! Access the underlying ConnectionData class
     const ConnectionData* connectionData() const;

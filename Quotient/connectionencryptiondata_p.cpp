@@ -6,6 +6,8 @@
 #include "syncdata.h"
 #include "user.h"
 
+#include "csapi/to_device.h"
+
 #include "e2ee/qolmutility.h"
 
 #include "events/encryptedevent.h"
@@ -337,7 +339,10 @@ void ConnectionEncryptionData::consumeToDeviceEvent(EventPtr toDeviceEvent)
         outdatedUsers += event->senderId();
         encryptionUpdateRequired = true;
         pendingEncryptedEvents.push_back(std::move(event));
+        return;
     }
+    emit q->toDeviceEventReceived(*toDeviceEvent, toDeviceEvent->fullJson()[SenderKey].toString(),
+                                  std::nullopt);
 }
 
 bool ConnectionEncryptionData::processIfVerificationEvent(const Event& evt,
@@ -399,9 +404,45 @@ void ConnectionEncryptionData::handleEncryptedToDeviceEvent(const EncryptedEvent
         [this](const SecretSendEvent& sse) {
             emit q->secretReceived(sse.requestId(), sse.secret());
         },
-        [](const Event& evt) {
-            qCWarning(E2EE) << "Skipping encrypted to_device event, type" << evt.matrixType();
+        [this, &event](const Event& evt) {
+            // 0.9 does not handle forwarded keys; drop them so their secrets never reach clients
+            if (evt.matrixType() == DummyEvent::TypeId
+                || evt.matrixType() == "m.forwarded_room_key"_L1)
+                return;
+            const auto deviceId = deviceIdForCurveKey(event.senderId(), event.senderKey());
+            qCDebug(E2EE) << "Passing on encrypted to_device event, type" << evt.matrixType()
+                          << "from" << event.senderId() << deviceId;
+            emit q->toDeviceEventReceived(
+                evt, event.senderId(),
+                EncryptionInfo{ deviceId, senderTrust(event.senderId(), deviceId) });
         });
+}
+
+SenderTrust ConnectionEncryptionData::senderTrust(const QString& userId,
+                                                  const QString& deviceId) const
+{
+    if (deviceId.isEmpty())
+        return SenderTrust::UnknownDevice;
+    auto query = database.prepareQuery(
+        "SELECT selfVerified FROM tracked_devices WHERE matrixId=:matrixId AND deviceId=:deviceId;"_L1);
+    query.bindValue(":matrixId"_L1, userId);
+    query.bindValue(":deviceId"_L1, deviceId);
+    database.execute(query);
+    if (!query.next())
+        return SenderTrust::UnknownDevice;
+    if (q->isVerifiedDevice(userId, deviceId))
+        return SenderTrust::Verified;
+    return query.value("selfVerified"_L1).toBool() ? SenderTrust::UnverifiedIdentity
+                                                   : SenderTrust::UnsignedDevice;
+}
+
+QString ConnectionEncryptionData::deviceIdForCurveKey(const QString& userId,
+                                                      const QString& curveKey) const
+{
+    for (const auto& device : deviceKeys.value(userId))
+        if (device.keys.value("curve25519:"_L1 + device.deviceId) == curveKey)
+            return device.deviceId;
+    return {};
 }
 
 void ConnectionEncryptionData::handleMasterKeys(const QHash<QString, CrossSigningKey>& masterKeys)
@@ -896,14 +937,6 @@ void ConnectionEncryptionData::doSendSessionKeyToDevices(
     const QMultiHash<QString, QString>& devices)
 {
     qDebug(E2EE) << "Sending room key to devices:" << sessionId << messageIndex;
-    QHash<QString, QHash<QString, QString>> hash;
-    for (const auto& [userId, deviceId] : devices.asKeyValueRange())
-        if (!hasOlmSession(userId, deviceId)) {
-            hash[userId].insert(deviceId, "signed_curve25519"_L1);
-            qDebug(E2EE) << "Adding" << userId << deviceId
-                         << "to keys to claim";
-        }
-
     const auto sendKey = [devices, this, sessionId, messageIndex, sessionKey,
                           roomId] {
         QHash<QString, QHash<QString, QJsonObject>> usersToDevicesToContent;
@@ -937,18 +970,102 @@ void ConnectionEncryptionData::doSendSessionKeyToDevices(
         }
     };
 
+    ensureOlmSessions(devices, [sendKey](bool claimed) {
+        if (claimed)
+            sendKey();
+    });
+}
+
+void ConnectionEncryptionData::ensureOlmSessions(const QMultiHash<QString, QString>& devices,
+                                                 std::function<void(bool)> onDone)
+{
+    QHash<QString, QHash<QString, QString>> hash;
+    for (const auto& [userId, deviceId] : devices.asKeyValueRange())
+        if (!hasOlmSession(userId, deviceId)) {
+            hash[userId].insert(deviceId, "signed_curve25519"_L1);
+            qDebug(E2EE) << "Adding" << userId << deviceId << "to keys to claim";
+        }
+
     if (hash.isEmpty()) {
-        sendKey();
+        onDone(true);
         return;
     }
 
-    q->callApi<ClaimKeysJob>(hash).then(q, [this, sendKey](const ClaimKeysJob* job) {
+    q->callApi<ClaimKeysJob>(hash).onResult(q, [this, onDone](ClaimKeysJob* job) {
+        if (!job->status().good()) {
+            onDone(false);
+            return;
+        }
         for (const auto& [userId, userDevices] : job->oneTimeKeys().asKeyValueRange())
             for (const auto& [deviceId, keys] : std::as_const(userDevices).asKeyValueRange())
                 createOlmSession(userId, deviceId, keys);
 
-        sendKey();
+        onDone(true);
     });
+}
+
+QFuture<std::expected<Connection::UsersToDevices, BaseJob::Status>>
+ConnectionEncryptionData::sendEncryptedToDevices(const QString& eventType,
+                                                 const QJsonObject& content,
+                                                 const Connection::UsersToDevices& devices)
+{
+    using Result = std::expected<Connection::UsersToDevices, BaseJob::Status>;
+    auto promise = std::make_shared<QPromise<Result>>();
+    promise->start();
+    const auto isUs = [this](const QString& userId, const QString& deviceId) {
+        return userId == q->userId() && deviceId == q->deviceId();
+    };
+    auto send = [this, eventType, content, devices, promise, isUs] {
+        Connection::UsersToDevices failed;
+        QMultiHash<QString, QString> knownDevices;
+        for (const auto& [userId, deviceIds] : devices.asKeyValueRange())
+            for (const auto& deviceId : deviceIds) {
+                if (isUs(userId, deviceId) || curveKeyForUserDevice(userId, deviceId).isEmpty())
+                    failed[userId] += deviceId;
+                else
+                    knownDevices.insert(userId, deviceId);
+            }
+        ensureOlmSessions(knownDevices, [this, eventType, content, knownDevices, failed,
+                                         promise](bool) mutable {
+            const auto payload = Event::basicJson(eventType, content);
+            Connection::UsersToDevicesToContent messages;
+            for (const auto& [userId, deviceId] : knownDevices.asKeyValueRange()) {
+                if (hasOlmSession(userId, deviceId))
+                    messages[userId][deviceId] = assembleEncryptedContent(payload, userId, deviceId);
+                else
+                    failed[userId] += deviceId;
+            }
+            if (messages.isEmpty()) {
+                promise->addResult(Result(failed));
+                promise->finish();
+                return;
+            }
+            q->callApi<SendToDeviceJob>(BackgroundRequest, EncryptedEvent::TypeId,
+                                        q->generateTxnId(), messages)
+                .onResult(q, [promise, failed](SendToDeviceJob* job) {
+                    promise->addResult(job->status().good()
+                                           ? Result(failed)
+                                           : Result(std::unexpected(job->status())));
+                    promise->finish();
+                });
+        });
+    };
+
+    // Fetch the keys of devices that are not known yet
+    bool needsQuery = false;
+    for (const auto& [userId, deviceIds] : devices.asKeyValueRange())
+        for (const auto& deviceId : deviceIds)
+            if (!isUs(userId, deviceId) && curveKeyForUserDevice(userId, deviceId).isEmpty()) {
+                trackedUsers += userId;
+                outdatedUsers += userId;
+                needsQuery = true;
+            }
+    if (needsQuery) {
+        QObject::connect(q, &Connection::finishedQueryingKeys, q, send, Qt::SingleShotConnection);
+        loadOutdatedUserDevices();
+    } else
+        send();
+    return promise->future();
 }
 
 void ConnectionEncryptionData::sendSessionKeyToDevices(

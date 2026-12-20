@@ -34,4 +34,5 @@ quotient_add_test(NAME testcrosssigning)
 quotient_add_test(NAME testkeyimport)
 quotient_add_test(NAME testsettings)
 quotient_add_test(NAME testthread NEEDS_MOCK_SERVER)
+quotient_add_test(NAME testtodevice)
 

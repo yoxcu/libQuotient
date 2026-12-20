@@ -649,6 +649,9 @@ void Connection::Private::consumeToDeviceEvents(Events&& toDeviceEvents)
     for (auto&& tdEvt : std::move(toDeviceEvents)) {
         if (encryptionData)
             encryptionData->consumeToDeviceEvent(std::move(tdEvt));
+        else if (!tdEvt->is<EncryptedEvent>())
+            emit q->toDeviceEventReceived(*tdEvt, tdEvt->fullJson()[SenderKey].toString(),
+                                          std::nullopt);
     }
 }
 
@@ -1902,6 +1905,18 @@ void Connection::Private::sendNextToDevice(const std::pair<QString, QString>& ta
     it->running = job;
     // finished() comes after success, after the last retry failed, and on abandon()
     QObject::connect(job, &BaseJob::finished, q, [this, target] { sendNextToDevice(target); });
+}
+
+QFuture<std::expected<Connection::UsersToDevices, BaseJob::Status>>
+Connection::sendEncryptedToDevices(const QString& eventType, const QJsonObject& content,
+                                   const UsersToDevices& devices)
+{
+    if (!d->encryptionData) {
+        qWarning(E2EE) << "E2EE is off for" << objectName()
+                       << "- no encrypted to-device message will be sent";
+        return makeReadyValueFuture(std::expected<UsersToDevices, BaseJob::Status>(devices));
+    }
+    return d->encryptionData->sendEncryptedToDevices(eventType, content, devices);
 }
 
 bool Connection::isVerifiedSession(const QByteArray& megolmSessionId) const

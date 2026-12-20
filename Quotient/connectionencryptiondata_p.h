@@ -78,6 +78,9 @@ namespace _impl {
             const QString& roomId,
             const QOlmOutboundGroupSession& outboundSession,
             const QMultiHash<QString, QString>& devices);
+        QFuture<std::expected<Connection::UsersToDevices, BaseJob::Status>> sendEncryptedToDevices(
+            const QString& eventType, const QJsonObject& content,
+            const Connection::UsersToDevices& devices);
 
         template <typename... ArgTs>
         KeyVerificationSession* setupKeyVerificationSession(
@@ -114,6 +117,12 @@ namespace _impl {
         void consumeDevicesList(const DevicesList &devicesList);
         bool processIfVerificationEvent(const Event& evt, bool encrypted);
         void handleEncryptedToDeviceEvent(const EncryptedEvent& event);
+        QString deviceIdForCurveKey(const QString& userId, const QString& curveKey) const;
+        SenderTrust senderTrust(const QString& userId, const QString& deviceId) const;
+
+        //! Claim one-time keys and create Olm sessions for the devices that have none
+        void ensureOlmSessions(const QMultiHash<QString, QString>& devices,
+                               std::function<void(bool)> onDone);
 
         // This function assumes that an olm session with (user, device) exists
         std::pair<QOlmMessage::Type, QByteArray> olmEncryptMessage(

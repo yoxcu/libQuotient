@@ -1,0 +1,389 @@
+// SPDX-FileCopyrightText: 2026 Michael Auer <mick@yoxcu.de>
+//
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+#include <Quotient/connection_p.h>
+#include <Quotient/connectiondata.h>
+#include <Quotient/connectionencryptiondata_p.h>
+#include <Quotient/events/keyverificationevent.h>
+#include <Quotient/syncdata.h>
+
+#include <QtCore/QPointer>
+#include <QtCore/QStandardPaths>
+#include <QtNetwork/QTcpServer>
+#include <QtNetwork/QTcpSocket>
+#include <QtTest/QTest>
+
+using namespace Quotient;
+
+namespace {
+//! A minimal homeserver that answers every request with a canned JSON object
+class MockServer : public QTcpServer {
+public:
+    QHash<QString, QJsonObject> replies; // path fragment -> reply
+    int status = 200;
+    QList<std::pair<QString, QJsonObject>> requests; // path, body
+    QString holdNext; // the next request with this in its path gets its reply on release()
+    QList<std::function<void()>> held;
+
+    MockServer()
+    {
+        listen(QHostAddress::LocalHost);
+        connect(this, &QTcpServer::newConnection, this, [this] {
+            while (auto* socket = nextPendingConnection())
+                serve(socket);
+        });
+    }
+
+    QUrl url() const { return QUrl(u"http://127.0.0.1:%1"_s.arg(serverPort())); }
+
+    void release()
+    {
+        for (const auto& reply : std::exchange(held, {}))
+            reply();
+    }
+
+    qsizetype count(QLatin1String pathFragment) const
+    {
+        return std::ranges::count_if(requests, [pathFragment](const auto& r) {
+            return r.first.contains(pathFragment);
+        });
+    }
+
+private:
+    void serve(QTcpSocket* socket)
+    {
+        auto buffer = std::make_shared<QByteArray>();
+        connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        connect(socket, &QTcpSocket::readyRead, socket, [this, socket, buffer] {
+            buffer->append(socket->readAll());
+            while (true) {
+                const auto headerEnd = buffer->indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    return;
+                const auto header = buffer->left(headerEnd);
+                qsizetype length = 0;
+                for (const auto& line : header.split('\n'))
+                    if (line.toLower().startsWith("content-length:"))
+                        length = line.mid(15).trimmed().toLongLong();
+                if (buffer->size() < headerEnd + 4 + length)
+                    return;
+                const auto path =
+                    QString::fromLatin1(header.left(header.indexOf("\r\n")).split(' ').value(1));
+                requests.append(
+                    { path, QJsonDocument::fromJson(buffer->mid(headerEnd + 4, length)).object() });
+                buffer->remove(0, headerEnd + 4 + length);
+
+                QJsonObject reply;
+                for (const auto& [fragment, r] : replies.asKeyValueRange())
+                    if (path.contains(fragment))
+                        reply = r;
+                const auto body = QJsonDocument(reply).toJson(QJsonDocument::Compact);
+                const auto response = "HTTP/1.1 " + QByteArray::number(status)
+                                      + " X\r\nContent-Type: application/json\r\nContent-Length: "
+                                      + QByteArray::number(body.size()) + "\r\n\r\n" + body;
+                if (!holdNext.isEmpty() && path.contains(holdNext)) {
+                    holdNext.clear();
+                    held.append([socket = QPointer(socket), response] {
+                        if (socket)
+                            socket->write(response);
+                    });
+                } else
+                    socket->write(response);
+            }
+        });
+    }
+};
+} // namespace
+
+class TestToDevice : public QObject {
+    Q_OBJECT
+
+    // Like Connection::makeMockConnection() but with a device id
+    Connection* makeConnection(const QString& userId, const QString& deviceId,
+                               bool encryption = true)
+    {
+        auto* c = new Connection(this);
+        c->d->data->setIdentity(userId, deviceId, "token");
+        if (encryption) {
+            c->d->encryptionData =
+                std::make_unique<_impl::ConnectionEncryptionData>(c, PicklingKey::generate());
+            c->d->encryptionData->database.clear();
+            c->d->encryptionData->olmAccount.setupNewAccount();
+        }
+        return c;
+    }
+
+    // Let \p c know the device keys of \p other, as if a key query returned them
+    static void learnDeviceKeys(Connection* c, const Connection* other)
+    {
+        const QJsonObject json{
+            { "device_keys"_L1,
+              QJsonObject{ { other->userId(),
+                             QJsonObject{ { other->deviceId(),
+                                            toJson(other->olmAccount()->deviceKeys()) } } } } }
+        };
+        auto jobMock = Mocked<QueryKeysJob>(QHash<QString, QStringList>{});
+        jobMock.setResult(QJsonDocument(json));
+        c->d->encryptionData->handleQueryKeys(collectResponse(&jobMock));
+    }
+
+    // Let the server hand out one signed one-time key of \p c
+    static void serveOneTimeKey(MockServer& server, Connection* c)
+    {
+        auto* account = c->olmAccount();
+        account->generateOneTimeKeys(1);
+        QJsonObject oneTimeKeys;
+        for (const auto& [keyId, key] :
+             account->signOneTimeKeys(account->oneTimeKeys()).asKeyValueRange())
+            oneTimeKeys.insert(keyId, std::get<SignedOneTimeKey>(key).toJson());
+        server.replies.insert(
+            u"/keys/claim"_s,
+            QJsonObject{
+                { "one_time_keys"_L1,
+                  QJsonObject{ { c->userId(), QJsonObject{ { c->deviceId(), oneTimeKeys } } } } } });
+    }
+
+    // Decrypt the Olm message for \p to in a captured /sendToDevice body
+    static EventPtr decryptFor(Connection* to, const Connection* from, const QJsonObject& sendBody)
+    {
+        const auto event =
+            loadEvent<EncryptedEvent>(QJsonObject{ { "type"_L1, "m.room.encrypted"_L1 },
+                                                   { "sender"_L1, from->userId() },
+                                                   { "content"_L1, messageFor(sendBody, to) } });
+        return to->d->encryptionData->sessionDecryptMessage(*event).first;
+    }
+
+    struct Received {
+        QString type;
+        QJsonObject content;
+        QString senderId;
+        std::optional<EncryptionInfo> info;
+    };
+
+    void watch(Connection* c)
+    {
+        received.clear();
+        connect(c, &Connection::toDeviceEventReceived, this,
+                [this](const Event& event, const QString& senderId,
+                       const std::optional<EncryptionInfo>& info) {
+                    received.append({ event.matrixType(), event.contentJson(), senderId, info });
+                });
+    }
+
+    static QJsonObject messageFor(const QJsonObject& sendBody, const Connection* c)
+    {
+        return sendBody["messages"_L1][c->userId()][c->deviceId()].toObject();
+    }
+
+    QList<Received> received;
+
+private Q_SLOTS:
+    void initTestCase()
+    {
+        QStandardPaths::setTestModeEnabled(true);
+        QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).removeRecursively();
+    }
+
+    void receivePlaintext()
+    {
+        auto* c = makeConnection(u"@plain:example.org"_s, u"PLAINDEVICE"_s);
+        watch(c);
+        const QJsonObject content{ { "a"_L1, 1 } };
+        c->d->encryptionData->consumeToDeviceEvent(
+            loadEvent<Event>(QJsonObject{ { "type"_L1, "org.example.test"_L1 },
+                                          { "sender"_L1, "@carol:example.org"_L1 },
+                                          { "content"_L1, content } }));
+        QCOMPARE(received.size(), 1);
+        QCOMPARE(received[0].type, u"org.example.test"_s);
+        QCOMPARE(received[0].content, content);
+        QCOMPARE(received[0].senderId, u"@carol:example.org"_s);
+        QVERIFY(!received[0].info);
+    }
+
+    void receiveWithoutEncryption()
+    {
+        auto* c = makeConnection(u"@noe2ee:example.org"_s, u"NOE2EEDEVICE"_s, false);
+        watch(c);
+        SyncData sync;
+        sync.parseJson(QJsonObject{
+            { "next_batch"_L1, "s1"_L1 },
+            { "to_device"_L1,
+              QJsonObject{ { "events"_L1,
+                             QJsonArray{ QJsonObject{ { "type"_L1, "org.example.test"_L1 },
+                                                      { "sender"_L1, "@carol:example.org"_L1 },
+                                                      { "content"_L1, QJsonObject{} } },
+                                         QJsonObject{ { "type"_L1, "m.room.encrypted"_L1 },
+                                                      { "sender"_L1, "@carol:example.org"_L1 },
+                                                      { "content"_L1, QJsonObject{} } } } } } } });
+        c->onSyncSuccess(std::move(sync));
+        QCOMPARE(received.size(), 1);
+        QCOMPARE(received[0].type, u"org.example.test"_s);
+        QVERIFY(!received[0].info);
+    }
+
+    void sendWithoutEncryption()
+    {
+        auto* c = makeConnection(u"@noe2ee2:example.org"_s, u"NOE2EEDEVICE"_s, false);
+        const Connection::UsersToDevices devices{ { u"@bob:example.org"_s, { u"BOBDEVICE"_s } } };
+        auto future = c->sendEncryptedToDevices(u"org.example.test"_s, {}, devices);
+        QVERIFY(future.isFinished());
+        QVERIFY(future.result().has_value());
+        QCOMPARE(*future.result(), devices);
+    }
+
+    void sendAndReceiveEncrypted()
+    {
+        MockServer server;
+        QVERIFY(server.isListening());
+        auto* alice = makeConnection(u"@alice:example.org"_s, u"ALICEDEVICE"_s);
+        auto* bob = makeConnection(u"@bob:example.org"_s, u"BOBDEVICE"_s);
+        alice->d->data->setBaseUrl(server.url());
+        learnDeviceKeys(alice, bob);
+        learnDeviceKeys(bob, alice);
+
+        serveOneTimeKey(server, bob);
+        server.replies.insert(u"/sendToDevice/"_s, QJsonObject{});
+
+        const auto eventType = u"io.element.call.encryption_keys"_s;
+        const QJsonObject content{ { "room_id"_L1, "!room:example.org"_L1 },
+                                   { "media_key"_L1,
+                                     QJsonObject{ { "index"_L1, 0 }, { "key"_L1, "a2V5"_L1 } } } };
+        const Connection::UsersToDevices devices{
+            { bob->userId(), { bob->deviceId(), u"UNKNOWN"_s } },
+            { alice->userId(), { alice->deviceId() } }
+        };
+        const Connection::UsersToDevices unreachable{ { bob->userId(), { u"UNKNOWN"_s } },
+                                                      { alice->userId(), { alice->deviceId() } } };
+
+        // The unknown device is looked up first, then bob's device gets a session
+        auto future = alice->sendEncryptedToDevices(eventType, content, devices);
+        QVERIFY(QTest::qWaitFor([&future] { return future.isFinished(); }));
+        QVERIFY(future.result().has_value());
+        QCOMPARE(*future.result(), unreachable);
+        QCOMPARE(server.requests.size(), 3);
+        QVERIFY(server.requests[0].first.contains("/keys/query"_L1));
+        QVERIFY(server.requests[0].second["device_keys"_L1].toObject().contains(bob->userId()));
+        server.requests.removeFirst();
+        QVERIFY(server.requests[0].first.contains("/keys/claim"_L1));
+        QCOMPARE(server.requests[0].second["one_time_keys"_L1].toObject().keys(),
+                 QStringList{ bob->userId() });
+        QVERIFY(server.requests[1].first.contains("/sendToDevice/m.room.encrypted/"_L1));
+        const auto messages = server.requests[1].second["messages"_L1].toObject();
+        QCOMPARE(messages.keys(), QStringList{ bob->userId() });
+        QCOMPARE(messages[bob->userId()].toObject().keys(), QStringList{ bob->deviceId() });
+        QVERIFY(alice->hasOlmSession(bob->userId(), bob->deviceId()));
+
+        watch(bob);
+        const auto deliver = [bob, alice](const QJsonObject& message) {
+            bob->d->encryptionData->consumeToDeviceEvent(
+                loadEvent<Event>(QJsonObject{ { "type"_L1, "m.room.encrypted"_L1 },
+                                              { "sender"_L1, alice->userId() },
+                                              { "content"_L1, message } }));
+        };
+        deliver(messageFor(server.requests[1].second, bob));
+        QCOMPARE(received.size(), 1);
+        QCOMPARE(received[0].type, eventType);
+        QCOMPARE(received[0].content, content);
+        QCOMPARE(received[0].senderId, alice->userId());
+        QVERIFY(received[0].info);
+        QCOMPARE(received[0].info->senderDeviceId, alice->deviceId());
+        QCOMPARE(received[0].info->senderTrust, SenderTrust::UnsignedDevice);
+
+        // The session exists now: no second claim
+        const Connection::UsersToDevices bobOnly{ { bob->userId(), { bob->deviceId() } } };
+        future = alice->sendEncryptedToDevices(eventType, content, bobOnly);
+        QVERIFY(QTest::qWaitFor([&future] { return future.isFinished(); }));
+        QVERIFY(future.result().has_value());
+        QVERIFY(future.result()->isEmpty());
+        QCOMPARE(server.requests.size(), 3);
+        QVERIFY(server.requests[2].first.contains("/sendToDevice/m.room.encrypted/"_L1));
+        bob->database()->setSessionVerified("ed25519:"_L1 + alice->deviceId());
+        deliver(messageFor(server.requests[2].second, bob));
+        QCOMPARE(received.size(), 2);
+        QCOMPARE(received[1].content, content);
+        QCOMPARE(received[1].info->senderTrust, SenderTrust::Verified);
+
+        // Events that the library handles itself are not passed on
+        future = alice->sendEncryptedToDevices(u"m.dummy"_s, {}, bobOnly);
+        QVERIFY(QTest::qWaitFor([&future] { return future.isFinished(); }));
+        QCOMPARE(server.requests.size(), 4);
+        deliver(messageFor(server.requests[3].second, bob));
+        QCOMPARE(received.size(), 2);
+        // 0.9 does not handle forwarded keys; their secrets must not reach clients
+        future = alice->sendEncryptedToDevices(u"m.forwarded_room_key"_s,
+                                               { { "session_key"_L1, "c2VjcmV0"_L1 } }, bobOnly);
+        QVERIFY(QTest::qWaitFor([&future] { return future.isFinished(); }));
+        QCOMPARE(server.requests.size(), 5);
+        deliver(messageFor(server.requests[4].second, bob));
+        QCOMPARE(received.size(), 2);
+
+        // Known devices need no key query, also right after one has finished
+        std::optional<decltype(future)> nested;
+        connect(
+            alice, &Connection::finishedQueryingKeys, this,
+            [&] { nested = alice->sendEncryptedToDevices(eventType, content, bobOnly); },
+            Qt::SingleShotConnection);
+        alice->d->encryptionData->outdatedUsers += bob->userId();
+        alice->d->encryptionData->loadOutdatedUserDevices();
+        QVERIFY(QTest::qWaitFor([&nested] { return nested && nested->isFinished(); }));
+        QVERIFY(nested->result().has_value());
+        QVERIFY(nested->result()->isEmpty());
+
+        // A failed send request gives its status
+        server.status = 400;
+        server.replies.insert(u"/sendToDevice/"_s, QJsonObject{ { "errcode"_L1, "M_UNKNOWN"_L1 } });
+        future = alice->sendEncryptedToDevices(eventType, content, bobOnly);
+        QVERIFY(QTest::qWaitFor([&future] { return future.isFinished(); }));
+        QVERIFY(!future.result().has_value());
+        QCOMPARE(future.result().error().code, BaseJob::IncorrectRequest);
+    }
+
+    void outOfOrderDelivery()
+    {
+        MockServer server;
+        auto* alice = makeConnection(u"@alice4:example.org"_s, u"ALICE4DEVICE"_s);
+        auto* bob = makeConnection(u"@bob4:example.org"_s, u"BOB4DEVICE"_s);
+        alice->d->data->setBaseUrl(server.url());
+        learnDeviceKeys(alice, bob);
+        learnDeviceKeys(bob, alice);
+        serveOneTimeKey(server, bob);
+        server.replies.insert(u"/sendToDevice/"_s, QJsonObject{});
+        const Connection::UsersToDevices bobOnly{ { bob->userId(), { bob->deviceId() } } };
+        auto future = alice->sendEncryptedToDevices(u"org.example.first"_s, {}, bobOnly);
+        QVERIFY(QTest::qWaitFor([&future] { return future.isFinished(); }));
+        QVERIFY(future.result().has_value() && future.result()->isEmpty());
+
+        // A verification message waits in the per-device queue of sendToDevice()...
+        server.holdNext = u"/sendToDevice/"_s;
+        alice->sendToDevice(bob->userId(), bob->deviceId(),
+                            KeyVerificationRequestEvent(u"txn"_s, alice->deviceId(),
+                                                        { u"m.sas.v1"_s },
+                                                        QDateTime::currentDateTime()),
+                            true);
+        QVERIFY(QTest::qWaitFor([&server] { return server.held.size() == 1; }));
+        // ...but a call key to the same device does not wait for it
+        const QJsonObject content{ { "key"_L1, "a2V5"_L1 } };
+        future =
+            alice->sendEncryptedToDevices(u"io.element.call.encryption_keys"_s, content, bobOnly);
+        QVERIFY(QTest::qWaitFor([&future] { return future.isFinished(); }));
+        QVERIFY(future.result().has_value() && future.result()->isEmpty());
+        server.release();
+        QVERIFY(QTest::qWaitFor([alice] { return alice->d->toDeviceQueues.isEmpty(); }));
+        QCOMPARE(server.requests.size(), 4); // claim, first, verification, call key
+        const auto verificationBody = server.requests[2].second;
+        const auto callKeyBody = server.requests[3].second;
+
+        // Bob gets them in the reverse order of encryption; Olm decrypts both
+        const auto callKey = decryptFor(bob, alice, callKeyBody);
+        QVERIFY(callKey);
+        QCOMPARE(callKey->matrixType(), u"io.element.call.encryption_keys"_s);
+        QCOMPARE(callKey->contentJson(), content);
+        const auto verification = decryptFor(bob, alice, verificationBody);
+        QVERIFY(verification);
+        QCOMPARE(verification->matrixType(), KeyVerificationRequestEvent::TypeId);
+    }
+};
+
+QTEST_GUILESS_MAIN(TestToDevice)
+#include "testtodevice.moc"

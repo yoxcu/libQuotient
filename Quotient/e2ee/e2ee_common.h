@@ -354,6 +354,25 @@ private:
 
 using OneTimeKeys = QHash<QString, std::variant<QString, SignedOneTimeKey>>;
 
+//! \brief How much the device that sent an encrypted event is trusted
+//!
+//! This is the state at the time of decryption; it may change later.
+enum class SenderTrust : uint8_t {
+    Verified, //!< The device is verified, directly or via cross-signing
+    UnverifiedIdentity, //!< The device is cross-signed but its owner is not verified
+    VerificationViolation, //!< The owner was verified before but their identity has changed
+    UnsignedDevice, //!< The device is not cross-signed by its owner
+    UnknownDevice, //!< The device is not known, e.g. because it has been deleted
+    InsecureSource, //!< The key came from an insecure source, e.g. a key export file
+    MismatchedSender, //!< The sender is not the owner of the device
+};
+
+//! The device that sent an encrypted event and how much it is trusted
+struct EncryptionInfo {
+    QString senderDeviceId; //!< Empty if the device is not known
+    SenderTrust senderTrust = SenderTrust::UnknownDevice;
+};
+
 } // namespace Quotient
 
 Q_DECLARE_METATYPE(Quotient::SignedOneTimeKey)
