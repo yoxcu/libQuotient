@@ -793,7 +793,9 @@ bool ConnectionEncryptionData::createOlmSession(
         return false;
     }
     saveSession(*session, recipientCurveKey);
-    olmSessions[recipientCurveKey].push_back(std::move(*session));
+    // The newest session goes first: messages to this device are sent on it
+    auto& sessions = olmSessions[recipientCurveKey];
+    sessions.insert(sessions.begin(), std::move(*session));
     return true;
 }
 
@@ -840,23 +842,6 @@ QJsonObject ConnectionEncryptionData::assembleEncryptedContent(
         .contentJson();
 }
 
-std::pair<QByteArray, QByteArray> doDecryptMessage(const QOlmSession& session,
-                                                   const QOlmMessage& message,
-                                                   auto&& andThen)
-{
-    const auto expectedMessage = session.decrypt(message);
-    if (expectedMessage) {
-        const auto result = std::pair{ *expectedMessage, session.sessionId() };
-        andThen();
-        return result;
-    }
-    const auto errorLine = message.type() == QOlmMessage::PreKey
-                               ? "Failed to decrypt prekey message:"
-                               : "Failed to decrypt message:";
-    qCDebug(E2EE) << errorLine << expectedMessage.error();
-    return {};
-}
-
 std::pair<QByteArray, QByteArray> ConnectionEncryptionData::sessionDecryptMessage(
     const QJsonObject& personalCipherObject, const QByteArray& senderKey)
 {
@@ -869,17 +854,36 @@ std::pair<QByteArray, QByteArray> ConnectionEncryptionData::sessionDecryptMessag
     const QOlmMessage message{
         personalCipherObject.value(BodyKey).toString().toLatin1(), msgType
     };
-    for (const auto& session : olmSessions[senderKey])
-        if (msgType == QOlmMessage::General
-            || session.matchesInboundSessionFrom(senderKey, message)) {
-            return doDecryptMessage(session, message, [this, &session] {
-                q->database()->setOlmSessionLastReceived(
-                    session.sessionId(), QDateTime::currentDateTime());
-            });
-        }
+    // The session that decrypted a message goes first and is stored with its
+    // new state; the database loads the sessions in the same order (the most
+    // recently received first), so we answer on the session the other side
+    // uses, also after a restart
+    auto& sessions = olmSessions[senderKey];
+    const auto received = [this, &sessions, &senderKey](auto sessionIt) {
+        std::rotate(sessions.begin(), sessionIt, std::next(sessionIt));
+        const auto& session = sessions.front();
+        database.updateOlmSession(senderKey, session);
+        database.setOlmSessionLastReceived(session.sessionId(), QDateTime::currentDateTime());
+    };
+    // The sender may use any of the sessions we have with it (it may not know
+    // the newest yet, or prefer another), so try them all
+    for (auto it = sessions.begin(); it != sessions.end(); ++it) {
+        if (msgType == QOlmMessage::PreKey && !it->matchesInboundSessionFrom(senderKey, message))
+            continue;
+        if (auto decrypted = it->decrypt(message)) {
+            const auto sessionId = it->sessionId();
+            received(it);
+            return { std::move(*decrypted), sessionId };
+        } else
+            qCDebug(E2EE) << "Failed to decrypt message with session" << it->sessionId()
+                          << decrypted.error();
+        if (msgType == QOlmMessage::PreKey)
+            return {}; // Only the session that the message was made for can decrypt it
+    }
 
     if (msgType == QOlmMessage::General) {
-        qCWarning(E2EE) << "Failed to decrypt message";
+        qCWarning(E2EE) << "Failed to decrypt message with any of" << sessions.size()
+                        << "sessions";
         return {};
     }
 
@@ -896,10 +900,15 @@ std::pair<QByteArray, QByteArray> ConnectionEncryptionData::sessionDecryptMessag
                        << newSession.sessionId();
         // Keep going though
     }
-    return doDecryptMessage(newSession, message, [this, &senderKey, &newSession] {
-        saveSession(newSession, senderKey);
-        olmSessions[senderKey].push_back(std::move(newSession));
-    });
+    auto decrypted = newSession.decrypt(message);
+    if (!decrypted) {
+        qCDebug(E2EE) << "Failed to decrypt prekey message:" << decrypted.error();
+        return {};
+    }
+    const auto sessionId = newSession.sessionId();
+    saveSession(newSession, senderKey);
+    sessions.insert(sessions.begin(), std::move(newSession));
+    return { std::move(*decrypted), sessionId };
 }
 
 std::pair<EventPtr, QByteArray> ConnectionEncryptionData::sessionDecryptMessage(
@@ -932,16 +941,18 @@ std::pair<EventPtr, QByteArray> ConnectionEncryptionData::sessionDecryptMessage(
         }
         auto senderId = encryptedEvent.senderId();
         auto deviceId = query.value("deviceId"_L1).toString();
+        // Once per device and run: claiming a key uses up one of the other side's
+        if (triedDevices.contains({ senderId, deviceId }))
+            return {};
+        triedDevices += { senderId, deviceId };
         QHash<QString, QHash<QString, QString>> hash{ { encryptedEvent.senderId(),
                                                         { { deviceId, "signed_curve25519"_L1 } } } };
         q->callApi<ClaimKeysJob>(hash).then(q, [this, deviceId, senderId](const auto* job) {
-            if (triedDevices.contains({ senderId, deviceId })) {
-                return;
-            }
-            triedDevices += { senderId, deviceId };
-            qDebug(E2EE) << "Sending dummy event to" << senderId << deviceId;
-            createOlmSession(senderId, deviceId, job->oneTimeKeys()[senderId][deviceId]);
-            q->sendToDevice(senderId, deviceId, DummyEvent(), true);
+            qCDebug(E2EE) << "Sending dummy event to" << senderId << deviceId;
+            // The new session goes first, so the dummy event is its first
+            // (pre-key) message and the other side learns it
+            if (createOlmSession(senderId, deviceId, job->oneTimeKeys()[senderId][deviceId]))
+                q->sendToDevice(senderId, deviceId, DummyEvent(), true);
         });
         return {};
     }

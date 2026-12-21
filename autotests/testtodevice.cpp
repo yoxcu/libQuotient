@@ -756,6 +756,122 @@ private Q_SLOTS:
         QCOMPARE(sent[1], room->pendingEvents()[1]->transactionId());
     }
 
+    void olmSessionChoice()
+    {
+        MockServer aliceServer;
+        MockServer bobServer;
+        auto* alice = makeConnection(u"@alice5:example.org"_s, u"ALICE5DEVICE"_s);
+        auto* bob = makeConnection(u"@bob5:example.org"_s, u"BOB5DEVICE"_s);
+        alice->d->data->setBaseUrl(aliceServer.url());
+        bob->d->data->setBaseUrl(bobServer.url());
+        learnDeviceKeys(alice, bob);
+        learnDeviceKeys(bob, alice);
+        aliceServer.replies.insert(u"/sendToDevice/"_s, QJsonObject{});
+        bobServer.replies.insert(u"/sendToDevice/"_s, QJsonObject{});
+
+        const auto curveKey = [](const Connection* c) {
+            return c->olmAccount()->identityKeys().curve25519.toLatin1();
+        };
+        // The session ids of \p c with \p other, in memory and as loaded from the database
+        const auto sessionIds = [&curveKey](Connection* c, const Connection* other) {
+            QByteArrayList ids;
+            for (const auto& session : c->d->encryptionData->olmSessions[curveKey(other)])
+                ids.append(session.sessionId());
+            return ids;
+        };
+        const auto storedIds = [&curveKey](Connection* c, const Connection* other) {
+            QByteArrayList ids;
+            for (const auto& session : c->database()->loadOlmSessions()[curveKey(other)])
+                ids.append(session.sessionId());
+            return ids;
+        };
+        const auto send = [](Connection* from, const Connection* to, MockServer& server,
+                             const QString& type) {
+            const auto future = from->sendEncryptedToDevices(
+                type, {}, { { to->userId(), { to->deviceId() } } });
+            QVERIFY(QTest::qWaitFor([&future] { return future.isFinished(); }));
+            QVERIFY(future.result().has_value() && future.result()->isEmpty());
+            QVERIFY(server.requests.last().first.contains("/sendToDevice/m.room.encrypted/"_L1));
+        };
+        const auto lastType = [&curveKey](MockServer& server, const Connection* to) {
+            return messageFor(server.requests.last().second, to)["ciphertext"_L1]
+                       [QString::fromLatin1(curveKey(to))]["type"_L1]
+                .toInt(-1);
+        };
+
+        // Session 1, used both ways
+        serveOneTimeKey(aliceServer, bob);
+        send(alice, bob, aliceServer, u"org.example.one"_s);
+        QVERIFY(decryptFor(bob, alice, aliceServer.requests.last().second));
+        QTest::qWait(5); // distinct timestamps
+        send(bob, alice, bobServer, u"org.example.two"_s);
+        QCOMPARE(lastType(bobServer, alice), int(QOlmMessage::General));
+        QVERIFY(decryptFor(alice, bob, bobServer.requests.last().second));
+        const auto first = sessionIds(alice, bob);
+        QCOMPARE(first.size(), 1);
+        QCOMPARE(sessionIds(bob, alice), first);
+
+        // Session 2: alice sends on the newest session, as a pre-key message
+        QTest::qWait(5);
+        serveOneTimeKey(aliceServer, bob);
+        auto* bobAccount = bob->olmAccount();
+        QVERIFY(alice->d->encryptionData->createOlmSession(
+            bob->userId(), bob->deviceId(),
+            bobAccount->signOneTimeKeys(bobAccount->oneTimeKeys())));
+        const auto second = sessionIds(alice, bob);
+        QCOMPARE(second.size(), 2);
+        QCOMPARE(second[1], first[0]);
+        QCOMPARE(storedIds(alice, bob), second);
+        send(alice, bob, aliceServer, u"org.example.three"_s);
+        QCOMPARE(lastType(aliceServer, bob), int(QOlmMessage::PreKey));
+        QVERIFY(decryptFor(bob, alice, aliceServer.requests.last().second));
+        // The receiver puts it first too, in memory and in the database
+        QCOMPARE(sessionIds(bob, alice), second);
+        QCOMPARE(storedIds(bob, alice), second);
+
+        // A message on the older session still decrypts and makes it the newest
+        QTest::qWait(5);
+        std::ranges::reverse(alice->d->encryptionData->olmSessions[curveKey(bob)]);
+        send(alice, bob, aliceServer, u"org.example.four"_s);
+        QCOMPARE(lastType(aliceServer, bob), int(QOlmMessage::General));
+        const auto onOlder = aliceServer.requests.last().second;
+        const auto decrypted = decryptFor(bob, alice, onOlder);
+        QVERIFY(decrypted);
+        QCOMPARE(decrypted->matrixType(), u"org.example.four"_s);
+        QCOMPARE(sessionIds(bob, alice), (QByteArrayList{ first[0], second[0] }));
+        QCOMPARE(storedIds(bob, alice), sessionIds(bob, alice));
+        QCOMPARE(bobServer.count("/keys/claim"_L1), 0);
+
+        // The ratchet is stored after decryption: a second delivery of the same
+        // message fails also after a restart, and bob starts a new session...
+        bob->d->encryptionData->olmSessions = bob->database()->loadOlmSessions();
+        serveOneTimeKey(bobServer, alice);
+        const auto sent = bobServer.count("/sendToDevice/"_L1);
+        QVERIFY(!decryptFor(bob, alice, onOlder));
+        QVERIFY(QTest::qWaitFor([&bobServer, sent] {
+            return bobServer.count("/sendToDevice/"_L1) > sent;
+        }));
+        QVERIFY(bobServer.requests.last().first.contains("/sendToDevice/m.room.encrypted/"_L1));
+        QCOMPARE(bobServer.count("/keys/claim"_L1), 1);
+        const auto recovered = sessionIds(bob, alice);
+        QCOMPARE(recovered.size(), 3);
+        QCOMPARE(recovered.mid(1), (QByteArrayList{ first[0], second[0] }));
+        // ...whose first message (the dummy event) is a pre-key message that
+        // alice takes as her newest session with bob
+        QCOMPARE(lastType(bobServer, alice), int(QOlmMessage::PreKey));
+        QVERIFY(decryptFor(alice, bob, bobServer.requests.last().second));
+        QCOMPARE(sessionIds(alice, bob)[0], recovered[0]);
+        send(alice, bob, aliceServer, u"org.example.five"_s);
+        QCOMPARE(lastType(aliceServer, bob), int(QOlmMessage::General));
+        QVERIFY(decryptFor(bob, alice, aliceServer.requests.last().second));
+        QCOMPARE(sessionIds(bob, alice)[0], recovered[0]);
+
+        // One recovery per device and run: no second claim
+        QVERIFY(!decryptFor(bob, alice, onOlder));
+        QTest::qWait(50);
+        QCOMPARE(bobServer.count("/keys/claim"_L1), 1);
+    }
+
     void stateAfter()
     {
         auto* c = makeConnection(u"@state:example.org"_s, u"STATEDEVICE"_s, false);
