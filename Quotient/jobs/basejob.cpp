@@ -287,7 +287,10 @@ QNetworkRequest BaseJob::Private::prepareRequest() const
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setMaximumRedirectsAllowed(10);
-    req.setAttribute(QNetworkRequest::HttpPipeliningAllowedAttribute, true);
+    // No pipelining: Qt would queue a request behind the open long-poll /sync
+    // on the same connection, instead of opening another one, so it would wait
+    // until the sync returns, up to its timeout
+    req.setAttribute(QNetworkRequest::HttpPipeliningAllowedAttribute, false);
     // Qt doesn't combine HTTP2 with SSL quite right, occasionally crashing at
     // what seems like an attempt to write to a closed channel. If/when that
     // changes, false should be turned to true below.
