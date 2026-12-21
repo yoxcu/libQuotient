@@ -486,7 +486,10 @@ public:
         QMultiHash<QString, QString> devices;
         for (const auto& user : memberNameMap.values() + membersInvited)
             for (const auto& deviceId : connection->devicesForUser(user))
-                devices.insert(user, deviceId);
+                // Our own device has the session already and cannot decrypt
+                // an Olm message from itself
+                if (user != connection->userId() || deviceId != connection->deviceId())
+                    devices.insert(user, deviceId);
 
         return connection->database()->devicesWithoutKey(
             id, devices, currentOutboundMegolmSession->sessionId());
