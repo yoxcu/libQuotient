@@ -21,6 +21,10 @@
 using namespace Quotient;
 using namespace Quotient::_impl;
 
+namespace {
+constexpr int MaxRecoveryClaimAttempts = 3;
+}
+
 // Below, encryptionData gets filled inside setupPicklingKey() instead of returning the future for
 // a pickling key and then, in CED::setup(), another future for ConnectionEncryptionData because
 // Qt versions before 6.5.2 don't handle QFutures with move-only data quite well (see QTBUG-112513).
@@ -942,9 +946,14 @@ std::pair<EventPtr, QByteArray> ConnectionEncryptionData::sessionDecryptMessage(
         auto senderId = encryptedEvent.senderId();
         auto deviceId = query.value("deviceId"_L1).toString();
         const auto recoveryClaim = std::pair{ senderId, deviceId };
-        // Once per device and run: claiming a key uses up one of the other side's
         if (triedDevices.contains(recoveryClaim) || recoveryClaimsInFlight.contains(recoveryClaim))
             return {};
+        // Bound replay-driven recovery to three logical claims per device and run
+        if (recoveryClaimAttempts.value(recoveryClaim) >= MaxRecoveryClaimAttempts) {
+            triedDevices.insert(recoveryClaim);
+            return {};
+        }
+        ++recoveryClaimAttempts[recoveryClaim];
         recoveryClaimsInFlight.insert(recoveryClaim);
         QHash<QString, QHash<QString, QString>> hash{ { encryptedEvent.senderId(),
                                                         { { deviceId, "signed_curve25519"_L1 } } } };

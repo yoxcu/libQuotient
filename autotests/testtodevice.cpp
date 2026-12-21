@@ -856,72 +856,80 @@ private Q_SLOTS:
         BaseJob::setDefaultBackoffStrategy(noRetries);
         const auto restoreBackoff = qScopeGuard(
             [&defaultBackoff] { BaseJob::setDefaultBackoffStrategy(defaultBackoff); });
+        const auto pendingClaimJobs = [](const Connection* c) {
+            QList<ClaimKeysJob*> jobs;
+            for (auto* job : c->findChildren<BaseJob*>())
+                if (job->status().code == BaseJob::Pending)
+                    if (auto* claim = dynamic_cast<ClaimKeysJob*>(job))
+                        jobs.append(claim);
+            return jobs;
+        };
+        const auto waitForClaim = [](Connection* c, MockServer& server, qsizetype expected) {
+            return QTest::qWaitFor([c, &server, expected] {
+                return server.count("/keys/claim"_L1) == expected
+                       && c->d->encryptionData->recoveryClaimsInFlight.isEmpty();
+            });
+        };
 
-        // An HTTP error with a valid key body neither creates a session nor
-        // marks the device as tried, so the next replay retries the claim
-        serveOneTimeKey(bobServer, alice);
-        bobServer.status = 500;
-        QVERIFY(!decryptFor(bob, alice, onOlder));
-        QVERIFY(QTest::qWaitFor([&] {
-            return bobServer.count("/keys/claim"_L1) == 1
-                   && bobEncryption.recoveryClaimsInFlight.isEmpty();
-        }));
-        QCOMPARE(bobServer.count("/sendToDevice/"_L1), sent);
-        QCOMPARE(sessionIds(bob, alice), beforeRecovery);
-        QVERIFY(!bobEncryption.triedDevices.contains(recoveryClaim));
-
-        // A successful reply without a one-time key is retryable too
-        bobServer.status = 200;
-        bobServer.replies.insert(u"/keys/claim"_s,
-                                 QJsonObject{ { "one_time_keys"_L1, QJsonObject{} } });
-        QVERIFY(!decryptFor(bob, alice, onOlder));
-        QVERIFY(QTest::qWaitFor([&] {
-            return bobServer.count("/keys/claim"_L1) == 2
-                   && bobEncryption.recoveryClaimsInFlight.isEmpty();
-        }));
-        QCOMPARE(bobServer.count("/sendToDevice/"_L1), sent);
-        QCOMPARE(sessionIds(bob, alice), beforeRecovery);
-        QVERIFY(!bobEncryption.triedDevices.contains(recoveryClaim));
-
-        // A replay while the claim is held does not start another claim
+        // A replay while the first claim is held does not synchronously create
+        // another job
         serveOneTimeKey(bobServer, alice);
         bobServer.holdNext = u"/keys/claim"_s;
+        const auto jobsBeforeCancel = pendingClaimJobs(bob).size();
         QVERIFY(!decryptFor(bob, alice, onOlder));
+        QCOMPARE(pendingClaimJobs(bob).size(), jobsBeforeCancel + 1);
         QVERIFY(QTest::qWaitFor([&bobServer] { return bobServer.held.size() == 1; }));
-        QCOMPARE(bobServer.count("/keys/claim"_L1), 3);
+        QCOMPARE(bobServer.count("/keys/claim"_L1), 1);
         QVERIFY(bobEncryption.recoveryClaimsInFlight.contains(recoveryClaim));
+        const auto jobsDuringHold = pendingClaimJobs(bob).size();
         QVERIFY(!decryptFor(bob, alice, onOlder));
-        QTest::qWait(50);
-        QCOMPARE(bobServer.count("/keys/claim"_L1), 3);
+        QCOMPARE(pendingClaimJobs(bob).size(), jobsDuringHold);
+        QCOMPARE(bobServer.count("/keys/claim"_L1), 1);
         QCOMPARE(bobServer.count("/sendToDevice/"_L1), sent);
 
         // Cancelling the held claim cleans up the in-flight marker and allows
-        // the next replay to recover
-        ClaimKeysJob* pendingClaim = nullptr;
-        for (auto* job : bob->findChildren<BaseJob*>())
-            if (job->status().code == BaseJob::Pending)
-                if (auto* claim = dynamic_cast<ClaimKeysJob*>(job))
-                    pendingClaim = claim;
-        QVERIFY(pendingClaim);
-        pendingClaim->abandon();
-        QVERIFY(QTest::qWaitFor([&bobEncryption] {
-            return bobEncryption.recoveryClaimsInFlight.isEmpty();
-        }));
+        // the next replay to recover. Drain the job before releasing the reply
+        // and checking for late side effects.
+        const auto pendingJobs = pendingClaimJobs(bob);
+        QCOMPARE(pendingJobs.size(), 1);
+        QPointer<ClaimKeysJob> canceledClaim = pendingJobs.first();
+        canceledClaim->abandon();
+        QTRY_VERIFY(canceledClaim.isNull());
+        QTRY_VERIFY(bobEncryption.recoveryClaimsInFlight.isEmpty());
         bobServer.release();
-        QCOMPARE(bobServer.count("/keys/claim"_L1), 3);
+        QCoreApplication::processEvents();
+        QCOMPARE(bobServer.count("/keys/claim"_L1), 1);
         QCOMPARE(bobServer.count("/sendToDevice/"_L1), sent);
         QCOMPARE(sessionIds(bob, alice), beforeRecovery);
         QVERIFY(!bobEncryption.triedDevices.contains(recoveryClaim));
+        QCOMPARE(bobEncryption.recoveryClaimAttempts.value(recoveryClaim), 1);
 
-        // The retry succeeds and bob starts a new session...
+        // An HTTP error with a valid key body neither creates a session nor
+        // marks the device as tried, so the next replay retries the claim
+        bobServer.status = 500;
+        const auto jobsBeforeHttpError = pendingClaimJobs(bob).size();
         QVERIFY(!decryptFor(bob, alice, onOlder));
+        QCOMPARE(pendingClaimJobs(bob).size(), jobsBeforeHttpError + 1);
+        QVERIFY(waitForClaim(bob, bobServer, 2));
+        QCOMPARE(bobServer.count("/sendToDevice/"_L1), sent);
+        QCOMPARE(sessionIds(bob, alice), beforeRecovery);
+        QVERIFY(!bobEncryption.triedDevices.contains(recoveryClaim));
+        QCOMPARE(bobEncryption.recoveryClaimAttempts.value(recoveryClaim), 2);
+
+        // The third and final attempt succeeds and bob starts a new session...
+        bobServer.status = 200;
+        const auto jobsBeforeSuccess = pendingClaimJobs(bob).size();
+        QVERIFY(!decryptFor(bob, alice, onOlder));
+        QCOMPARE(pendingClaimJobs(bob).size(), jobsBeforeSuccess + 1);
         QVERIFY(QTest::qWaitFor([&bobServer, sent] {
             return bobServer.count("/sendToDevice/"_L1) > sent;
         }));
         QVERIFY(bobServer.requests.last().first.contains("/sendToDevice/m.room.encrypted/"_L1));
-        QCOMPARE(bobServer.count("/keys/claim"_L1), 4);
+        QVERIFY(waitForClaim(bob, bobServer, 3));
+        QCOMPARE(bobServer.count("/keys/claim"_L1), 3);
         QVERIFY(bobEncryption.recoveryClaimsInFlight.isEmpty());
         QVERIFY(bobEncryption.triedDevices.contains(recoveryClaim));
+        QCOMPARE(bobEncryption.recoveryClaimAttempts.value(recoveryClaim), 3);
         const auto recovered = sessionIds(bob, alice);
         QCOMPARE(recovered.size(), 3);
         QCOMPARE(recovered.mid(1), (QByteArrayList{ first[0], second[0] }));
@@ -935,10 +943,90 @@ private Q_SLOTS:
         QVERIFY(decryptFor(bob, alice, aliceServer.requests.last().second));
         QCOMPARE(sessionIds(bob, alice)[0], recovered[0]);
 
-        // One successful recovery per device and run: no second claim
+        // One successful recovery per device and run: replaying synchronously
+        // creates no second job
+        const auto jobsAfterSuccess = pendingClaimJobs(bob).size();
         QVERIFY(!decryptFor(bob, alice, onOlder));
-        QTest::qWait(50);
-        QCOMPARE(bobServer.count("/keys/claim"_L1), 4);
+        QCOMPARE(pendingClaimJobs(bob).size(), jobsAfterSuccess);
+        QCOMPARE(bobServer.count("/keys/claim"_L1), 3);
+
+        // A separate connection run checks that empty replies are retryable
+        // and that three failed logical claims exhaust the attempt budget
+        MockServer alice7Server;
+        MockServer bob7Server;
+        auto* alice7 = makeConnection(u"@alice7:example.org"_s, u"ALICE7DEVICE"_s);
+        auto* bob7 = makeConnection(u"@bob7:example.org"_s, u"BOB7DEVICE"_s);
+        alice7->d->data->setBaseUrl(alice7Server.url());
+        bob7->d->data->setBaseUrl(bob7Server.url());
+        learnDeviceKeys(alice7, bob7);
+        learnDeviceKeys(bob7, alice7);
+        alice7Server.replies.insert(u"/sendToDevice/"_s, QJsonObject{});
+        bob7Server.replies.insert(u"/sendToDevice/"_s, QJsonObject{});
+        serveOneTimeKey(alice7Server, bob7);
+        send(alice7, bob7, alice7Server, u"org.example.budget"_s);
+        const auto budgetReplay = alice7Server.requests.last().second;
+        QVERIFY(decryptFor(bob7, alice7, budgetReplay));
+        auto& bob7Encryption = *bob7->d->encryptionData;
+        const auto budgetClaim = std::pair{ alice7->userId(), alice7->deviceId() };
+        const auto budgetSessions = sessionIds(bob7, alice7);
+        const auto budgetSent = bob7Server.count("/sendToDevice/"_L1);
+
+        // Attempt 1: HTTP 200 with no one-time key
+        bob7Server.replies.insert(u"/keys/claim"_s,
+                                  QJsonObject{ { "one_time_keys"_L1, QJsonObject{} } });
+        const auto jobsBeforeEmpty = pendingClaimJobs(bob7).size();
+        QVERIFY(!decryptFor(bob7, alice7, budgetReplay));
+        QCOMPARE(pendingClaimJobs(bob7).size(), jobsBeforeEmpty + 1);
+        QVERIFY(waitForClaim(bob7, bob7Server, 1));
+        QCOMPARE(bob7Encryption.recoveryClaimAttempts.value(budgetClaim), 1);
+        QVERIFY(!bob7Encryption.triedDevices.contains(budgetClaim));
+        QCOMPARE(sessionIds(bob7, alice7), budgetSessions);
+        QCOMPARE(bob7Server.count("/sendToDevice/"_L1), budgetSent);
+
+        // Attempt 2: the empty reply did not prevent this retry
+        serveOneTimeKey(bob7Server, alice7);
+        bob7Server.status = 500;
+        const auto jobsBeforeBudgetHttpError = pendingClaimJobs(bob7).size();
+        QVERIFY(!decryptFor(bob7, alice7, budgetReplay));
+        QCOMPARE(pendingClaimJobs(bob7).size(), jobsBeforeBudgetHttpError + 1);
+        QVERIFY(waitForClaim(bob7, bob7Server, 2));
+        QCOMPARE(bob7Encryption.recoveryClaimAttempts.value(budgetClaim), 2);
+        QVERIFY(!bob7Encryption.triedDevices.contains(budgetClaim));
+        QCOMPARE(sessionIds(bob7, alice7), budgetSessions);
+        QCOMPARE(bob7Server.count("/sendToDevice/"_L1), budgetSent);
+
+        // Attempt 3: another failure exhausts the budget
+        bob7Server.status = 200;
+        bob7Server.replies.insert(u"/keys/claim"_s,
+                                  QJsonObject{ { "one_time_keys"_L1, QJsonObject{} } });
+        const auto jobsBeforeLastAttempt = pendingClaimJobs(bob7).size();
+        QVERIFY(!decryptFor(bob7, alice7, budgetReplay));
+        QCOMPARE(pendingClaimJobs(bob7).size(), jobsBeforeLastAttempt + 1);
+        QVERIFY(waitForClaim(bob7, bob7Server, 3));
+        QCOMPARE(bob7Encryption.recoveryClaimAttempts.value(budgetClaim), 3);
+        QVERIFY(!bob7Encryption.triedDevices.contains(budgetClaim));
+        QCOMPARE(sessionIds(bob7, alice7), budgetSessions);
+        QCOMPARE(bob7Server.count("/sendToDevice/"_L1), budgetSent);
+
+        // Further replays mark the device tried without creating a job. The
+        // synchronous delta catches removal of the budget check immediately.
+        const auto jobsAtBudget = pendingClaimJobs(bob7).size();
+        QVERIFY(!decryptFor(bob7, alice7, budgetReplay));
+        const auto jobsAfterBudgetReplay = pendingClaimJobs(bob7);
+        // Capture the synchronous delta before draining an unexpected job, so
+        // a mutation fails cleanly instead of tearing down an active request
+        for (auto* job : jobsAfterBudgetReplay)
+            job->abandon();
+        QCoreApplication::processEvents();
+        QCOMPARE(jobsAfterBudgetReplay.size(), jobsAtBudget);
+        QVERIFY(bob7Encryption.triedDevices.contains(budgetClaim));
+        QCOMPARE(bob7Encryption.recoveryClaimAttempts.value(budgetClaim), 3);
+        QCOMPARE(bob7Server.count("/keys/claim"_L1), 3);
+        QCOMPARE(sessionIds(bob7, alice7), budgetSessions);
+        QCOMPARE(bob7Server.count("/sendToDevice/"_L1), budgetSent);
+        QVERIFY(!decryptFor(bob7, alice7, budgetReplay));
+        QCOMPARE(pendingClaimJobs(bob7).size(), jobsAtBudget);
+        QCOMPARE(bob7Server.count("/keys/claim"_L1), 3);
     }
 
     void stateAfter()
