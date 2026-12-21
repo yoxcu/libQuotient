@@ -941,19 +941,30 @@ std::pair<EventPtr, QByteArray> ConnectionEncryptionData::sessionDecryptMessage(
         }
         auto senderId = encryptedEvent.senderId();
         auto deviceId = query.value("deviceId"_L1).toString();
+        const auto recoveryClaim = std::pair{ senderId, deviceId };
         // Once per device and run: claiming a key uses up one of the other side's
-        if (triedDevices.contains({ senderId, deviceId }))
+        if (triedDevices.contains(recoveryClaim) || recoveryClaimsInFlight.contains(recoveryClaim))
             return {};
-        triedDevices += { senderId, deviceId };
+        recoveryClaimsInFlight.insert(recoveryClaim);
         QHash<QString, QHash<QString, QString>> hash{ { encryptedEvent.senderId(),
                                                         { { deviceId, "signed_curve25519"_L1 } } } };
-        q->callApi<ClaimKeysJob>(hash).then(q, [this, deviceId, senderId](const auto* job) {
-            qCDebug(E2EE) << "Sending dummy event to" << senderId << deviceId;
-            // The new session goes first, so the dummy event is its first
-            // (pre-key) message and the other side learns it
-            if (createOlmSession(senderId, deviceId, job->oneTimeKeys()[senderId][deviceId]))
-                q->sendToDevice(senderId, deviceId, DummyEvent(), true);
-        });
+        q->callApi<ClaimKeysJob>(hash)
+            .onResult(q, [this, recoveryClaim, deviceId, senderId](const auto* job) {
+                recoveryClaimsInFlight.remove(recoveryClaim);
+                if (!job->status().good())
+                    return;
+                // The new session goes first, so the dummy event is its first
+                // (pre-key) message and the other side learns it
+                if (createOlmSession(senderId, deviceId, job->oneTimeKeys()[senderId][deviceId])) {
+                    triedDevices.insert(recoveryClaim);
+                    qCDebug(E2EE) << "Sending dummy event to" << senderId << deviceId;
+                    q->sendToDevice(senderId, deviceId, DummyEvent(), true);
+                }
+            })
+            .onCanceled(q, [this, recoveryClaim]() -> ClaimKeysJob* {
+                recoveryClaimsInFlight.remove(recoveryClaim);
+                return nullptr;
+            });
         return {};
     }
 

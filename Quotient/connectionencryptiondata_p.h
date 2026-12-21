@@ -32,6 +32,7 @@ namespace _impl {
         QHash<QString, QHash<QString, DeviceKeys>> deviceKeys{};
         JobHandle<QueryKeysJob> currentQueryKeysJob{};
         QSet<std::pair<QString, QString>> triedDevices{};
+        QSet<std::pair<QString, QString>> recoveryClaimsInFlight{};
         //! An update of internal tracking structures (trackedUsers, e.g.) is
         //! needed
         bool encryptionUpdateRequired = false;
