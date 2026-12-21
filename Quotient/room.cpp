@@ -69,12 +69,18 @@
 #include <QtCore/QRegularExpression>
 #include <QtCore/QStringBuilder> // for efficient string concats (operator%)
 #include <QtCore/QTemporaryFile>
+#include <QtCore/QTimer>
 
 #include <array>
 #include <cmath>
 #include <functional>
 
 using namespace Quotient;
+
+namespace {
+//! An encrypted event waits at most this long for its room key share
+constexpr auto KeyShareTimeout = std::chrono::seconds(30);
+}
 using std::llround;
 
 enum EventsPlacement : int { Older = -1, Newer = 1 };
@@ -110,6 +116,8 @@ public:
 
     Timeline timeline;
     PendingEvents unsyncedEvents;
+    //! Encrypted events go out in order, each after its room key share
+    std::deque<std::pair<std::shared_ptr<bool>, std::function<void()>>> encryptedSends;
     QHash<QString, TimelineItem::index_t> eventsIndex;
     // A map from event id/relation type pairs to a vector of event pointers. Not using QMultiHash,
     // because we want to quickly return a number of relations for a given event without enumerating
@@ -306,6 +314,8 @@ public:
     PendingEvents::iterator addAsPending(RoomEventPtr&& event);
 
     const PendingEventItem& doSendEvent(PendingEvents::iterator eventItemIter);
+    void sendMessage(const QString& txnId, const QString& type, const QJsonObject& content);
+    void flushEncryptedSends();
 
     void onEventReachedServer(PendingEvents::iterator eventItemIter, const QString& eventId);
     void onEventSendingFailure(PendingEvents::iterator eventItemIter, const BaseJob* call = nullptr);
@@ -2079,9 +2089,6 @@ const PendingEventItem& Room::Private::doSendEvent(PendingEvents::iterator event
     const auto& eventItem = *eventItemIter;
     const auto txnId = eventItem->transactionId();
     // TODO, #133: Enqueue the job rather than immediately trigger it.
-    const RoomEvent* _event = eventItemIter->event();
-    std::unique_ptr<EncryptedEvent> encryptedEvent;
-
     if (!q->successorId().isEmpty()) { // TODO: replace with a proper power levels check
         qCWarning(MAIN) << q << "has been upgraded, event won't be sent";
         onEventSendingFailure(eventItemIter);
@@ -2101,9 +2108,19 @@ const PendingEventItem& Room::Private::doSendEvent(PendingEvents::iterator event
             createMegolmSession();
         }
 
-        // Send the session to other people
+        // Send the session to other people; the event follows once that is done,
+        // else receivers get the event before its key
+        auto keyShared = std::make_shared<bool>(false);
+        const auto onKeyShared = [this, room = QPointer<Room>(q), keyShared] {
+            if (!room || *keyShared)
+                return;
+            *keyShared = true;
+            flushEncryptedSends();
+        };
         connection->sendSessionKeyToDevices(id, *currentOutboundMegolmSession,
-                                            getDevicesWithoutKey());
+                                            getDevicesWithoutKey(), onKeyShared);
+        // Do not hold the event forever if the share never finishes
+        QTimer::singleShot(KeyShareTimeout, q, onKeyShared);
 
         const auto encrypted = currentOutboundMegolmSession->encrypt(
             QJsonDocument(eventItem->fullJson()).toJson());
@@ -2111,7 +2128,7 @@ const PendingEventItem& Room::Private::doSendEvent(PendingEvents::iterator event
             currentOutboundMegolmSession->messageCount() + 1);
         connection->database()->saveCurrentOutboundMegolmSession(
             id, *currentOutboundMegolmSession);
-        encryptedEvent = makeEvent<EncryptedEvent>(
+        auto encryptedEvent = makeEvent<EncryptedEvent>(
             encrypted, connection->olmAccount()->identityKeys().curve25519,
             connection->deviceId(), QString::fromLatin1(currentOutboundMegolmSession->sessionId()));
         encryptedEvent->setTransactionId(connection->generateTxnId());
@@ -2122,11 +2139,32 @@ const PendingEventItem& Room::Private::doSendEvent(PendingEvents::iterator event
         }
         // We show the unencrypted event locally while pending. The echo
         // check will throw the encrypted version out
-        _event = encryptedEvent.get();
+        encryptedSends.emplace_back(keyShared, [this, txnId, type = encryptedEvent->matrixType(),
+                                                content = encryptedEvent->contentJson()] {
+            sendMessage(txnId, type, content);
+        });
+        flushEncryptedSends();
+        return eventItem;
     }
 
-    if (auto call = connection->callApi<SendMessageJob>(BackgroundRequest, id, _event->matrixType(),
-                                                        txnId, _event->contentJson())) {
+    sendMessage(txnId, eventItem->matrixType(), eventItem->contentJson());
+    return eventItem;
+}
+
+void Room::Private::flushEncryptedSends()
+{
+    while (!encryptedSends.empty() && *encryptedSends.front().first) {
+        const auto send = std::move(encryptedSends.front().second);
+        encryptedSends.pop_front();
+        send();
+    }
+}
+
+void Room::Private::sendMessage(const QString& txnId, const QString& type,
+                                const QJsonObject& content)
+{
+    if (auto call = connection->callApi<SendMessageJob>(BackgroundRequest, id, type, txnId,
+                                                        content)) {
         // Below - find pending events by txnIds again because PendingEventItems may move around
         // as unsyncedEvents vector grows.
         Room::connect(call, &BaseJob::sentRequest, q, [this, txnId] {
@@ -2153,9 +2191,8 @@ const PendingEventItem& Room::Private::doSendEvent(PendingEvents::iterator event
 
             emit q->messageSent(txnId, call->eventId());
         });
-    } else
-        onEventSendingFailure(eventItemIter);
-    return eventItem;
+    } else if (const auto it = q->findPendingEvent(txnId); it != unsyncedEvents.end())
+        onEventSendingFailure(it);
 }
 
 void Room::Private::onEventReachedServer(PendingEvents::iterator eventItemIter,

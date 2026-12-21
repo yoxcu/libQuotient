@@ -81,7 +81,8 @@ namespace _impl {
         void sendSessionKeyToDevices(
             const QString& roomId,
             const QOlmOutboundGroupSession& outboundSession,
-            const QMultiHash<QString, QString>& devices);
+            const QMultiHash<QString, QString>& devices,
+            std::function<void()> onDone = {});
         QFuture<std::expected<Connection::UsersToDevices, BaseJob::Status>> sendEncryptedToDevices(
             const QString& eventType, const QJsonObject& content,
             const Connection::UsersToDevices& devices);
@@ -139,7 +140,7 @@ namespace _impl {
 
         void doSendSessionKeyToDevices(const QString& roomId, const QByteArray& sessionId,
             const QByteArray &sessionKey, uint32_t messageIndex,
-            const QMultiHash<QString, QString>& devices);
+            const QMultiHash<QString, QString>& devices, std::function<void()> onDone);
     };
 } // namespace _impl
 } // namespace Quotient

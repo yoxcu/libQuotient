@@ -997,11 +997,16 @@ std::pair<EventPtr, QByteArray> ConnectionEncryptionData::sessionDecryptMessage(
 void ConnectionEncryptionData::doSendSessionKeyToDevices(
     const QString& roomId, const QByteArray& sessionId,
     const QByteArray& sessionKey, uint32_t messageIndex,
-    const QMultiHash<QString, QString>& devices)
+    const QMultiHash<QString, QString>& devices, std::function<void()> onDone)
 {
     qDebug(E2EE) << "Sending room key to devices:" << sessionId << messageIndex;
+    // onDone: once the key is out (or could not be sent)
+    const auto done = [onDone = std::move(onDone)] {
+        if (onDone)
+            onDone();
+    };
     const auto sendKey = [devices, this, sessionId, messageIndex, sessionKey,
-                          roomId] {
+                          roomId, done] {
         QHash<QString, QHash<QString, QJsonObject>> usersToDevicesToContent;
         for (const auto& [targetUserId, targetDeviceId] : devices.asKeyValueRange()) {
             if (!hasOlmSession(targetUserId, targetDeviceId))
@@ -1020,8 +1025,13 @@ void ConnectionEncryptionData::doSendSessionKeyToDevices(
                 assembleEncryptedContent(keyEventJson, targetUserId,
                                          targetDeviceId);
         }
-        if (!usersToDevicesToContent.empty()) {
-            q->sendToDevices(EncryptedEvent::TypeId, usersToDevicesToContent);
+        if (usersToDevicesToContent.empty()) {
+            done();
+        } else {
+            if (auto* const job = q->sendToDevices(EncryptedEvent::TypeId, usersToDevicesToContent))
+                QObject::connect(job, &BaseJob::finished, q, done);
+            else
+                done();
             QVector<std::tuple<QString, QString, QString>> receivedDevices;
             receivedDevices.reserve(devices.size());
             for (const auto& [user, device] : devices.asKeyValueRange())
@@ -1033,9 +1043,11 @@ void ConnectionEncryptionData::doSendSessionKeyToDevices(
         }
     };
 
-    ensureOlmSessions(devices, [sendKey](bool claimed) {
+    ensureOlmSessions(devices, [sendKey, done](bool claimed) {
         if (claimed)
             sendKey();
+        else
+            done();
     });
 }
 
@@ -1133,11 +1145,12 @@ ConnectionEncryptionData::sendEncryptedToDevices(const QString& eventType,
 
 void ConnectionEncryptionData::sendSessionKeyToDevices(
     const QString& roomId, const QOlmOutboundGroupSession& outboundSession,
-    const QMultiHash<QString, QString>& devices)
+    const QMultiHash<QString, QString>& devices, std::function<void()> onDone)
 {
     auto closure = std::bind_front(&ConnectionEncryptionData::doSendSessionKeyToDevices, this,
                                    roomId, outboundSession.sessionId(), outboundSession.sessionKey(),
-                                   outboundSession.sessionMessageIndex(), devices);
+                                   outboundSession.sessionMessageIndex(), devices,
+                                   std::move(onDone));
     if (currentQueryKeysJob != nullptr) {
         currentQueryKeysJob = currentQueryKeysJob.onResult(q, std::move(closure));
     } else

@@ -417,6 +417,11 @@ public:
     void sendSessionKeyToDevices(const QString& roomId,
                                  const QOlmOutboundGroupSession& outboundSession,
                                  const QMultiHash<QString, QString>& devices);
+    //! As above; \p onDone is called once the key is sent or could not be sent
+    void sendSessionKeyToDevices(const QString& roomId,
+                                 const QOlmOutboundGroupSession& outboundSession,
+                                 const QMultiHash<QString, QString>& devices,
+                                 std::function<void()> onDone);
 
     QJsonObject decryptNotification(const QJsonObject &notification);
     QStringList devicesForUser(const QString& userId) const;

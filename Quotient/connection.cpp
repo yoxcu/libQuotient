@@ -1842,6 +1842,16 @@ void Connection::sendSessionKeyToDevices(
     d->encryptionData->sendSessionKeyToDevices(roomId, outboundSession, devices);
 }
 
+void Connection::sendSessionKeyToDevices(const QString& roomId,
+                                         const QOlmOutboundGroupSession& outboundSession,
+                                         const QMultiHash<QString, QString>& devices,
+                                         std::function<void()> onDone)
+{
+    Q_ASSERT(d->encryptionData != nullptr);
+    d->encryptionData->sendSessionKeyToDevices(roomId, outboundSession, devices,
+                                               std::move(onDone));
+}
+
 KeyVerificationSession* Connection::startKeyVerificationSession(const QString& userId,
                                                                 const QString& deviceId)
 {
