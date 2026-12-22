@@ -529,6 +529,15 @@ void Database::setDevicesReceivedKey(
     commit();
 }
 
+void Database::clearDeviceReceivedKeys(const QString& curveKey)
+{
+    auto query = prepareQuery(u"DELETE FROM sent_megolm_sessions WHERE identityKey=:identityKey;"_s);
+    query.bindValue(u":identityKey"_s, curveKey);
+    transaction();
+    execute(query);
+    commit();
+}
+
 QMultiHash<QString, QString> Database::devicesWithoutKey(
     const QString& roomId, QMultiHash<QString, QString> devices,
     const QByteArray& sessionId)

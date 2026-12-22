@@ -5,6 +5,7 @@
 #include <Quotient/connection_p.h>
 #include <Quotient/connectiondata.h>
 #include <Quotient/connectionencryptiondata_p.h>
+#include <Quotient/e2ee/qolminboundsession.h>
 #include <Quotient/e2ee/qolmoutboundsession.h>
 #include <Quotient/events/keyverificationevent.h>
 #include <Quotient/events/roomkeyevent.h>
@@ -160,6 +161,34 @@ class TestToDevice : public QObject {
                                                    { "sender"_L1, from->userId() },
                                                    { "content"_L1, messageFor(sendBody, to) } });
         return to->d->encryptionData->sessionDecryptMessage(*event).first;
+    }
+
+    // An encrypted room with \p c and \p others in it
+    static Room* makeEncryptedRoom(Connection* c, const QString& roomId, const QStringList& others)
+    {
+        const auto state = [c](const QString& type, const QString& stateKey, const QJsonObject& content) {
+            return QJsonObject{ { "type"_L1, type },
+                                { "state_key"_L1, stateKey },
+                                { "event_id"_L1, u"$"_s + type + stateKey },
+                                { "sender"_L1, c->userId() },
+                                { "origin_server_ts"_L1, 1000 },
+                                { "content"_L1, content } };
+        };
+        QJsonArray events{ state(u"m.room.encryption"_s, {},
+                                 { { "algorithm"_L1, "m.megolm.v1.aes-sha2"_L1 } }) };
+        for (const auto& userId : QStringList{ c->userId() } + others)
+            events.append(state(u"m.room.member"_s, userId, { { "membership"_L1, "join"_L1 } }));
+        SyncData data;
+        data.parseJson(QJsonObject{
+            { "next_batch"_L1, "s1"_L1 },
+            { "rooms"_L1,
+              QJsonObject{ { "join"_L1,
+                             QJsonObject{ { roomId,
+                                            QJsonObject{ { "state"_L1,
+                                                           QJsonObject{ { "events"_L1, events } } } } } } } } } });
+        c->onSyncSuccess(std::move(data));
+        QCoreApplication::processEvents();
+        return c->room(roomId);
     }
 
     struct Received {
@@ -709,33 +738,7 @@ private Q_SLOTS:
         server.replies.insert(u"/keys/upload"_s, QJsonObject{ { "one_time_key_counts"_L1, QJsonObject{} } });
         server.replies.insert(u"/send/"_s, QJsonObject{ { "event_id"_L1, "$sent"_L1 } });
 
-        // An encrypted room with bob in it
-        const auto roomId = u"!room6:example.org"_s;
-        const auto state = [](const QString& type, const QString& stateKey, const QJsonObject& content) {
-            return QJsonObject{ { "type"_L1, type },
-                                { "state_key"_L1, stateKey },
-                                { "event_id"_L1, u"$"_s + type + stateKey },
-                                { "sender"_L1, "@alice6:example.org"_L1 },
-                                { "origin_server_ts"_L1, 1000 },
-                                { "content"_L1, content } };
-        };
-        const QJsonObject join{ { "membership"_L1, "join"_L1 } };
-        SyncData data;
-        data.parseJson(QJsonObject{
-            { "next_batch"_L1, "s1"_L1 },
-            { "rooms"_L1,
-              QJsonObject{ { "join"_L1,
-                             QJsonObject{ { roomId,
-                                            QJsonObject{ { "state"_L1,
-                                                           QJsonObject{ { "events"_L1,
-                                                                          QJsonArray{
-                                                                              state(u"m.room.encryption"_s, {},
-                                                                                    { { "algorithm"_L1, "m.megolm.v1.aes-sha2"_L1 } }),
-                                                                              state(u"m.room.member"_s, alice->userId(), join),
-                                                                              state(u"m.room.member"_s, bob->userId(), join) } } } } } } } } } } });
-        alice->onSyncSuccess(std::move(data));
-        QCoreApplication::processEvents();
-        auto* room = alice->room(roomId);
+        auto* room = makeEncryptedRoom(alice, u"!room6:example.org"_s, { bob->userId() });
         QVERIFY(room && room->usesEncryption());
 
         // The event waits until bob has the room key: else bob gets it first
@@ -1027,6 +1030,100 @@ private Q_SLOTS:
         QVERIFY(!decryptFor(bob7, alice7, budgetReplay));
         QCOMPARE(pendingClaimJobs(bob7).size(), jobsAtBudget);
         QCOMPARE(bob7Server.count("/keys/claim"_L1), 3);
+    }
+
+    void roomKeyAgainAfterNewOlmSession()
+    {
+        MockServer aliceServer, bobServer;
+        auto* alice = makeConnection(u"@alice10:example.org"_s, u"ALICE10DEVICE"_s);
+        auto* bob = makeConnection(u"@bob10:example.org"_s, u"BOB10DEVICE"_s);
+        auto* carol = makeConnection(u"@carol10:example.org"_s, u"CAROL10DEVICE"_s);
+        alice->d->data->setBaseUrl(aliceServer.url());
+        alice->d->useEncryption = true;
+        bob->d->data->setBaseUrl(bobServer.url());
+        learnDeviceKeys(alice, bob);
+        learnDeviceKeys(alice, carol);
+        learnDeviceKeys(bob, alice);
+        learnDeviceKeys(carol, alice);
+        for (auto* server : { &aliceServer, &bobServer }) {
+            server->replies.insert(u"/sendToDevice/"_s, QJsonObject{});
+            server->replies.insert(u"/keys/upload"_s,
+                                   QJsonObject{ { "one_time_key_counts"_L1, QJsonObject{} } });
+        }
+        aliceServer.replies.insert(u"/send/"_s, QJsonObject{ { "event_id"_L1, "$sent"_L1 } });
+        const auto bodies = [](const MockServer& server, QLatin1String pathFragment) {
+            QList<QJsonObject> result;
+            for (const auto& [path, body] : server.requests)
+                if (path.contains(pathFragment))
+                    result.append(body);
+            return result;
+        };
+        const auto sendToDevice = [](Connection* from, const Connection* to) {
+            const auto future = from->sendEncryptedToDevices(
+                u"org.example.x"_s, {}, { { to->userId(), { to->deviceId() } } });
+            return QTest::qWaitFor([&future] { return future.isFinished(); })
+                   && future.result().has_value() && future.result()->isEmpty();
+        };
+        const auto roomKeyFor = [](Connection* to, const Connection* from, const QJsonObject& body) {
+            return eventCast<RoomKeyEvent>(decryptFor(to, from, body));
+        };
+
+        // Alice goes back to an older state of her Olm session with bob, so the
+        // room key that she sends next is encrypted with a used message key
+        serveOneTimeKey(aliceServer, bob);
+        QVERIFY(sendToDevice(alice, bob));
+        QVERIFY(decryptFor(bob, alice, aliceServer.requests.last().second));
+        auto olderSessions = alice->database()->loadOlmSessions();
+        QVERIFY(sendToDevice(alice, bob));
+        QVERIFY(decryptFor(bob, alice, aliceServer.requests.last().second));
+        alice->d->encryptionData->olmSessions = std::move(olderSessions);
+
+        auto* room = makeEncryptedRoom(alice, u"!room10:example.org"_s,
+                                       { bob->userId(), carol->userId() });
+        QVERIFY(room && room->usesEncryption());
+        serveOneTimeKey(aliceServer, carol);
+        aliceServer.requests.clear();
+        const auto post = [&](const QString& text, qsizetype expectedMessages) {
+            room->postText(text);
+            return QTest::qWaitFor([&] {
+                return aliceServer.count("/send/m.room.encrypted/"_L1) == expectedMessages;
+            });
+        };
+        QVERIFY(post(u"one"_s, 1));
+        auto keyShares = bodies(aliceServer, "/sendToDevice/"_L1);
+        QCOMPARE(keyShares.size(), 1);
+        const auto carolsKey = roomKeyFor(carol, alice, keyShares[0]);
+        QVERIFY(carolsKey);
+
+        // Bob cannot decrypt the key and opens a new Olm session
+        serveOneTimeKey(bobServer, alice);
+        QVERIFY(!decryptFor(bob, alice, keyShares[0]));
+        QVERIFY(QTest::qWaitFor([&bobServer] { return bobServer.count("/sendToDevice/"_L1) == 1; }));
+        const auto dummy = decryptFor(alice, bob, bobServer.requests.last().second);
+        QVERIFY(dummy);
+        QCOMPARE(dummy->matrixType(), DummyEvent::TypeId);
+
+        // The next message brings him, and only him, the same key at its current index
+        QVERIFY(post(u"two"_s, 2));
+        keyShares = bodies(aliceServer, "/sendToDevice/"_L1);
+        QCOMPARE(keyShares.size(), 2);
+        QCOMPARE(keyShares[1]["messages"_L1].toObject().keys(), QStringList{ bob->userId() });
+        const auto bobsKey = roomKeyFor(bob, alice, keyShares[1]);
+        QVERIFY(bobsKey);
+        QCOMPARE(bobsKey->sessionId(), carolsKey->sessionId());
+        auto inbound = QOlmInboundGroupSession::create(bobsKey->sessionKey());
+        QVERIFY(inbound.has_value());
+        const auto messages = bodies(aliceServer, "/send/m.room.encrypted/"_L1);
+        QVERIFY(!inbound->decrypt(messages[0]["ciphertext"_L1].toString().toLatin1()).has_value());
+        const auto second = inbound->decrypt(messages[1]["ciphertext"_L1].toString().toLatin1());
+        QVERIFY(second.has_value());
+        QCOMPARE(second->second, 1u);
+
+        // A message on a session that alice knows already does not bring it again
+        QVERIFY(sendToDevice(bob, alice));
+        QVERIFY(decryptFor(alice, bob, bobServer.requests.last().second));
+        QVERIFY(post(u"three"_s, 3));
+        QCOMPARE(aliceServer.count("/sendToDevice/"_L1), 2);
     }
 
     void deleteConnectionDuringRecovery()

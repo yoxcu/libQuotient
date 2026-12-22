@@ -913,6 +913,10 @@ std::pair<QByteArray, QByteArray> ConnectionEncryptionData::sessionDecryptMessag
         return {};
     }
     const auto sessionId = newSession.sessionId();
+    // A device that opens another session may have failed to decrypt what we
+    // sent before, room keys included. The next message in each room brings
+    // the current key again.
+    database.clearDeviceReceivedKeys(QString::fromLatin1(senderKey));
     saveSession(newSession, senderKey);
     sessions.insert(sessions.begin(), std::move(newSession));
     return { std::move(*decrypted), sessionId };

@@ -68,6 +68,8 @@ public:
         const QString& roomId,
         const QVector<std::tuple<QString, QString, QString>>& devices,
         const QByteArray& sessionId, uint32_t index);
+    // Makes devicesWithoutKey() return the device with this curve key again, in all rooms
+    void clearDeviceReceivedKeys(const QString& curveKey);
 
     bool isSessionVerified(const QString& edKey);
     void setSessionVerified(const QString& edKeyId);
