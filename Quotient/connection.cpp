@@ -518,7 +518,7 @@ QJsonObject toJson(const DirectChatsMap& directChats)
 void Connection::onSyncSuccess(SyncData&& data, bool fromCache)
 {
     if (d->encryptionData) {
-        d->encryptionData->onSyncSuccess(data);
+        d->encryptionData->onSyncSuccess(data, fromCache);
     }
     d->consumeToDeviceEvents(data.takeToDeviceEvents());
     d->data->setLastEvent(data.nextBatch());
@@ -1560,11 +1560,6 @@ void Connection::saveState() const
             accountDataEvents.append(Event::basicJson(e.first, e.second->contentJson()));
 
         rootObj.insert("account_data"_L1, QJsonObject{ { u"events"_s, accountDataEvents } });
-    }
-
-    if (d->encryptionData) {
-        QJsonObject keysJson = toJson(d->encryptionData->oneTimeKeysCount);
-        rootObj.insert("device_one_time_keys_count"_L1, keysJson);
     }
 
     const auto data =

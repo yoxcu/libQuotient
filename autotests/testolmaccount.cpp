@@ -13,10 +13,20 @@
 #include <Quotient/events/filesourceinfo.h>
 #include <Quotient/networkaccessmanager.h>
 #include <Quotient/room.h>
+#include <Quotient/syncdata.h>
 
 #include "testutils.h"
 
+#include <QtCore/QStandardPaths>
+
 using namespace Quotient;
+
+namespace {
+// Connection::onSyncSuccess() is protected
+struct SyncFeeder : Connection {
+    static constexpr auto onSync = &SyncFeeder::onSyncSuccess;
+};
+}
 
 void TestOlmAccount::pickleUnpickledTest()
 {
@@ -76,6 +86,35 @@ void TestOlmAccount::oneTimeKeysValid()
     olmAccount.generateOneTimeKeys(20);
     const auto oneTimeKeysFilled = olmAccount.oneTimeKeys();
     QCOMPARE(20, oneTimeKeysFilled.curve25519().size());
+}
+
+void TestOlmAccount::cachedStateKeepsOneTimeKeys()
+{
+    QStandardPaths::setTestModeEnabled(true);
+    const auto syncWithoutKeys = [](Connection* c) {
+        SyncData data;
+        data.parseJson({ { "next_batch"_L1, "s1"_L1 },
+                         { "device_one_time_keys_count"_L1,
+                           QJsonObject{ { SignedCurve25519Key, 0 } } } });
+        (c->*SyncFeeder::onSync)(std::move(data), false);
+    };
+    const auto keyCount = [](const auto& c) {
+        return c->olmAccount()->oneTimeKeys().curve25519().size();
+    };
+
+    // The state is saved before a sync response tells about the new keys
+    const std::unique_ptr<Connection> c(Connection::makeMockConnection("@otk:localhost"_L1));
+    syncWithoutKeys(c.get());
+    QCOMPARE(keyCount(c), 50);
+    c->saveState();
+
+    const std::unique_ptr<Connection> c2(Connection::makeMockConnection("@otk:localhost"_L1));
+    c2->loadState();
+    QCOMPARE(c2->nextBatchToken(), "s1"_L1);
+    QCOMPARE(keyCount(c2), 0);
+
+    syncWithoutKeys(c2.get());
+    QCOMPARE(keyCount(c2), 50);
 }
 
 void TestOlmAccount::deviceKeys()

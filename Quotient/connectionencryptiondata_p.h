@@ -35,7 +35,6 @@ namespace _impl {
         //! An update of internal tracking structures (trackedUsers, e.g.) is
         //! needed
         bool encryptionUpdateRequired = false;
-        QHash<QString, int> oneTimeKeysCount{};
         std::vector<std::unique_ptr<EncryptedEvent>> pendingEncryptedEvents{};
         bool isUploadingKeys = false;
         bool firstSync = true;
@@ -57,7 +56,7 @@ namespace _impl {
                              const QString& curveKey) const;
         bool hasOlmSession(const QString &user, const QString &deviceId) const;
 
-        void onSyncSuccess(SyncData &syncResponse);
+        void onSyncSuccess(SyncData& syncResponse, bool fromCache);
         void loadOutdatedUserDevices();
         void consumeToDeviceEvent(EventPtr toDeviceEvent);
         void encryptionUpdate(const QList<QString>& forUsers);

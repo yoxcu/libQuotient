@@ -259,15 +259,17 @@ bool ConnectionEncryptionData::hasOlmSession(const QString& user,
     return sessionIt != olmSessions.cend() && !sessionIt->second.empty();
 }
 
-void ConnectionEncryptionData::onSyncSuccess(SyncData& syncResponse)
+void ConnectionEncryptionData::onSyncSuccess(SyncData& syncResponse, bool fromCache)
 {
-    oneTimeKeysCount = syncResponse.deviceOneTimeKeysCount();
-    if (oneTimeKeysCount[SignedCurve25519Key]
-            < 0.4 * olmAccount.maxNumberOfOneTimeKeys()
+    // Only the server knows how many keys it has. Generating keys without need makes Olm drop the
+    // oldest ones, which others may already have claimed.
+    const auto oneTimeKeysCount =
+        syncResponse.deviceOneTimeKeysCount().value(SignedCurve25519Key);
+    if (!fromCache && oneTimeKeysCount < 0.4 * olmAccount.maxNumberOfOneTimeKeys()
         && !isUploadingKeys) {
         isUploadingKeys = true;
         olmAccount.generateOneTimeKeys(olmAccount.maxNumberOfOneTimeKeys() / 2
-                                       - oneTimeKeysCount[SignedCurve25519Key]);
+                                       - oneTimeKeysCount);
         auto keys = olmAccount.oneTimeKeys();
         auto job = olmAccount.createUploadKeyRequest(keys);
         q->run(job, ForegroundRequest);

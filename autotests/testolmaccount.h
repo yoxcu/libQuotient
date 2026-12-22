@@ -19,6 +19,7 @@ private Q_SLOTS:
     void signatureValid();
     void oneTimeKeysValid();
     //void removeOneTimeKeys();
+    void cachedStateKeepsOneTimeKeys();
     void deviceKeys();
     void encryptedFile();
     void uploadIdentityKey();
