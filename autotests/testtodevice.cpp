@@ -1029,6 +1029,32 @@ private Q_SLOTS:
         QCOMPARE(bob7Server.count("/keys/claim"_L1), 3);
     }
 
+    void deleteConnectionDuringRecovery()
+    {
+        // Logging out deletes the connection, also while a recovery claim is
+        // in flight (a wrong access shows with AddressSanitizer)
+        MockServer aliceServer, bobServer;
+        auto* alice = makeConnection(u"@alice9:example.org"_s, u"ALICE9DEVICE"_s);
+        auto* bob = makeConnection(u"@bob9:example.org"_s, u"BOB9DEVICE"_s);
+        alice->d->data->setBaseUrl(aliceServer.url());
+        bob->d->data->setBaseUrl(bobServer.url());
+        learnDeviceKeys(alice, bob);
+        learnDeviceKeys(bob, alice);
+        aliceServer.replies.insert(u"/sendToDevice/"_s, QJsonObject{});
+        serveOneTimeKey(aliceServer, bob);
+        const auto future = alice->sendEncryptedToDevices(u"org.example.x"_s, {}, { { bob->userId(), { bob->deviceId() } } });
+        QVERIFY(QTest::qWaitFor([&future] { return future.isFinished(); }));
+        const auto body = aliceServer.requests.last().second;
+        QVERIFY(decryptFor(bob, alice, body));
+        bobServer.holdNext = u"/keys/claim"_s;
+        // A replay cannot be decrypted, which starts the recovery
+        QVERIFY(!decryptFor(bob, alice, body));
+        QVERIFY(QTest::qWaitFor([&bobServer] { return bobServer.held.size() == 1; }));
+        QCOMPARE(bob->d->encryptionData->recoveryClaimsInFlight.size(), 1);
+        delete bob;
+        QCoreApplication::processEvents();
+    }
+
     void stateAfter()
     {
         auto* c = makeConnection(u"@state:example.org"_s, u"STATEDEVICE"_s, false);

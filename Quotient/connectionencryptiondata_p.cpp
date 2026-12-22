@@ -16,6 +16,7 @@
 #include <qt6keychain/keychain.h>
 
 #include <QtCore/QCoreApplication>
+#include <QtCore/QPointer>
 #include <QtCore/QPromise>
 
 using namespace Quotient;
@@ -970,8 +971,10 @@ std::pair<EventPtr, QByteArray> ConnectionEncryptionData::sessionDecryptMessage(
                     q->sendToDevice(senderId, deviceId, DummyEvent(), true);
                 }
             })
-            .onCanceled(q, [this, recoveryClaim]() -> ClaimKeysJob* {
-                recoveryClaimsInFlight.remove(recoveryClaim);
+            .onCanceled(q, [this, connection = QPointer(q), recoveryClaim]() -> ClaimKeysJob* {
+                // Deleting the connection cancels the claim too, after it has deleted this
+                if (connection)
+                    recoveryClaimsInFlight.remove(recoveryClaim);
                 return nullptr;
             });
         return {};
